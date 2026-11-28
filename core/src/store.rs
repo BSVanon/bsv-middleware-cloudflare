@@ -144,7 +144,7 @@ pub enum PrefixClaim {
 /// fault that is `Err`. In a host's tests:
 ///
 /// ```ignore
-/// // [dev-dependencies] bsv-middleware-core = { version = "0.4.4", features = ["conformance"] }
+/// // [dev-dependencies] bsv-middleware-core = { version = "0.4.5", features = ["conformance"] }
 /// use bsv_middleware_core::store::conformance;
 /// conformance::prefix_store(&my_store, "run-1").run().await.unwrap();
 /// ```

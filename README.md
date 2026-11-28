@@ -46,12 +46,15 @@ Error codes, HTTP statuses, and all `x-bsv-auth-*` / `x-bsv-payment-*` header na
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.7.5"
+bsv-middleware-cloudflare = "0.7.6"
 # Runtime-free hosts:
-bsv-middleware-core = "0.4.4"
+bsv-middleware-core = "0.4.5"
 ```
 
-Both crates require bsv-rs 0.8.12 or later in 0.8.x (caret). Work limits are optional, default `None`.
+Both crates require bsv-rs 0.8.14 or later in 0.8.x (caret). Work limits are optional, default `None`. Every script a
+payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (8,000,000 bytes, a sixteenth of a
+128 MB isolate); a host under another memory ceiling names its own with `verify_brc29_payment_budgeted_with_memory_limit`
+or `verify_brc29_payment_source_with_memory_limit`.
 A local evaluator decline names the resource and input as payer-side `Unverifiable` (`SpendRefused`),
 400 `ERR_PAYMENT_INVALID` in the adapter. A lone hashed leaf at a nonzero offset is refused by the
 SDK's `MerklePath`, with a payer-side refusal naming the offset. See [the migration](CHANGELOG.md).
@@ -351,7 +354,7 @@ and a write at one edge reaches the others after about 60 seconds.
 A DO auth backend does not change the payment backend; select D1 separately.
 
 ```toml
-bsv-middleware-cloudflare = { version = "0.7.5", features = ["d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.7.6", features = ["d1-claims"] }
 ```
 
 ## Session storage backends

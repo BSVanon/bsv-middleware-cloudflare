@@ -701,3 +701,321 @@ async fn mining_refusals_reach_the_correct_class() {
     p.beef = w.into_bytes();
     refusal(&p, tip, "InputValueOutOfRange", false).await;
 }
+
+/// A payment whose one unproven input spends a lock that builds an element
+/// of `element` bytes (`OP_0 <element> OP_NUM2BIN`) and duplicates it
+/// (`OP_DUP OP_2DROP OP_1`): `2 * element` bytes on one stack at its peak,
+/// then success. The shape of bsv-rs's `transaction_verify_memory_decline_m1118b`,
+/// its element built by the lock so the BEEF stays small.
+fn duplicating(element: u32) -> Payment {
+    const REQUIRED: u64 = 1000;
+    let (server_key, sender, prefix, suffix, derived) = derivation();
+    let mut lock = Script::new();
+    lock.write_opcode(0x00)
+        .write_number(i64::from(element))
+        .write_opcode(0x80)
+        .write_opcode(0x76)
+        .write_opcode(0x6d)
+        .write_opcode(0x51);
+    let locking = lock.to_binary();
+    let parent = serialize(
+        2,
+        &[TxInput {
+            txid: [0xaa; 32],
+            output_index: 0,
+            script: vec![],
+            sequence: u32::MAX,
+        }],
+        &[vec![]],
+        &[TxOutput {
+            satoshis: REQUIRED + 100,
+            script: locking,
+        }],
+        0,
+    );
+    let root = sha256d(&parent);
+    let raw = serialize(
+        2,
+        &[TxInput {
+            txid: root,
+            output_index: 0,
+            script: vec![],
+            sequence: u32::MAX,
+        }],
+        &[vec![]],
+        &[TxOutput {
+            satoshis: REQUIRED,
+            script: derived,
+        }],
+        0,
+    );
+    let mut shown = root;
+    shown.reverse();
+    Payment {
+        server_key,
+        sender,
+        prefix,
+        suffix,
+        beef: beef(&parent, &[raw], 800_000, &root),
+        output_index: 0,
+        required: REQUIRED,
+        roots: HashMap::from([(800_000, to_hex(&shown))]),
+    }
+}
+
+/// Peak `2 * 4_000_001 = 8_000_002` bytes: past the default by two.
+const OVER_THE_DEFAULT: u32 = 4_000_001;
+
+
+const HEADERS: Option<&str> = Some("https://headers.example.com");
+
+/// Every adapter door, the existing ones with their signatures unchanged:
+/// the answer of each for `p` (the URL doors are never asked for a root
+/// here: a decline, an underpayment and a wrong script are answered first).
+async fn adapter_doors(
+    p: &Payment,
+) -> Vec<(&'static str, Result<u64, bsv_middleware_cloudflare::PaymentVerifyError>)> {
+    use bsv_middleware_cloudflare as a;
+    let lookup = |height: u32| {
+        let answer = p.roots.get(&height).cloned().ok_or_else(|| "none".to_string());
+        async move { answer }
+    };
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    let (k, s, pre, suf, b, i, r) = (
+        p.server_key.as_str(),
+        p.sender.as_str(),
+        p.prefix.as_str(),
+        p.suffix.as_str(),
+        p.beef.as_slice(),
+        p.output_index,
+        p.required,
+    );
+    vec![
+        (
+            "verify_brc29_payment",
+            a::verify_brc29_payment(k, s, pre, suf, b, i, r, HEADERS).await,
+        ),
+        (
+            "verify_brc29_payment_verified",
+            a::verify_brc29_payment_verified(k, s, pre, suf, b, i, r, HEADERS)
+                .await
+                .map(|v| v.satoshis),
+        ),
+        (
+            "verify_brc29_payment_with_header_lookup",
+            a::verify_brc29_payment_with_header_lookup(k, s, pre, suf, b, i, r, lookup).await,
+        ),
+        (
+            "verify_brc29_payment_verdict",
+            a::verify_brc29_payment_verdict(k, s, pre, suf, b, i, r, Some(&service))
+                .await
+                .and_then(a::accept_verdict),
+        ),
+        (
+            "verify_brc29_payment_budgeted",
+            a::verify_brc29_payment_budgeted(k, s, pre, suf, b, i, r, HEADERS, None)
+                .await
+                .map(|v| v.satoshis),
+        ),
+        (
+            "verify_brc29_payment_budgeted(work)",
+            a::verify_brc29_payment_budgeted(k, s, pre, suf, b, i, r, HEADERS, Some(u64::MAX))
+                .await
+                .map(|v| v.satoshis),
+        ),
+        (
+            "verify_brc29_payment_source",
+            a::verify_brc29_payment_source(
+                k,
+                s,
+                pre,
+                suf,
+                &mut bsv_middleware_core::SliceSource::new(b),
+                i,
+                r,
+                HEADERS,
+                None,
+            )
+            .await
+            .map(|v| v.satoshis),
+        ),
+        (
+            "verify_brc29_payment_budgeted_with_memory_limit(None)",
+            a::verify_brc29_payment_budgeted_with_memory_limit(
+                k, s, pre, suf, b, i, r, HEADERS, None, None,
+            )
+            .await
+            .map(|v| v.satoshis),
+        ),
+        (
+            "verify_brc29_payment_source_with_memory_limit(None)",
+            a::verify_brc29_payment_source_with_memory_limit(
+                k,
+                s,
+                pre,
+                suf,
+                &mut bsv_middleware_core::SliceSource::new(b),
+                i,
+                r,
+                HEADERS,
+                None,
+                None,
+            )
+            .await
+            .map(|v| v.satoshis),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_spend_past_the_default_memory_budget_is_the_payers_400_at_every_adapter_door() {
+    assert_eq!(
+        bsv_middleware_cloudflare::DEFAULT_STACK_MEMORY_LIMIT,
+        8_000_000
+    );
+    let p = duplicating(OVER_THE_DEFAULT);
+    for (door, answer) in adapter_doors(&p).await {
+        let error = answer.expect_err(door);
+        assert!(
+            matches!(
+                error,
+                bsv_middleware_cloudflare::PaymentVerifyError::Unverifiable {
+                    reason: bsv_middleware_core::UnverifiableReason::SpendRefused {
+                        input: Some(0),
+                        ..
+                    }
+                }
+            ),
+            "{door}: {error:?}"
+        );
+        assert!(!error.is_server_side(), "{door}");
+        assert_eq!(error.response_class(), (400, "ERR_PAYMENT_INVALID"), "{door}");
+        let text = error.to_string();
+        assert!(
+            text.contains("script declined under a memory resource bound")
+                && text.contains("limit: 8000000"),
+            "{door}: {text}"
+        );
+    }
+    let text = bsv_middleware_cloudflare::verify_brc29_payment(
+        &p.server_key,
+        &p.sender,
+        &p.prefix,
+        &p.suffix,
+        &p.beef,
+        p.output_index,
+        p.required,
+        HEADERS,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    println!("MEMORY DECLINE (400 ERR_PAYMENT_INVALID): {text}");
+}
+
+#[tokio::test]
+async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
+    use bsv_middleware_cloudflare::PaymentVerifyError;
+    // One satoshi short of the quote: a spend the budget admits runs its
+    // scripts to the end and is answered on its output before any root is
+    // asked; a spend the budget declines is answered at the decline.
+    let mut p = duplicating(OVER_THE_DEFAULT);
+    p.required += 1;
+    for limit in [8_000_002, 16_000_000] {
+        let error = bsv_middleware_cloudflare::verify_brc29_payment_budgeted_with_memory_limit(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &p.beef,
+            p.output_index,
+            p.required,
+            HEADERS,
+            None,
+            Some(limit),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, PaymentVerifyError::Underpaid { .. }),
+            "{limit}: {error:?}"
+        );
+        let error = bsv_middleware_cloudflare::verify_brc29_payment_source_with_memory_limit(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &mut bsv_middleware_core::SliceSource::new(&p.beef),
+            p.output_index,
+            p.required,
+            HEADERS,
+            None,
+            Some(limit),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, PaymentVerifyError::Underpaid { .. }),
+            "{limit}: {error:?}"
+        );
+    }
+    for (door, answer) in adapter_doors(&p).await {
+        let error = answer.expect_err(door);
+        assert!(
+            error
+                .to_string()
+                .contains("script declined under a memory resource bound"),
+            "{door}: {error:?}"
+        );
+    }
+    // At the quote, through the lookup the adapter's slice doors share with the
+    // core: Verified under a larger budget.
+    p.required -= 1;
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    let verified = bsv_middleware_core::verify_brc29_payment_stream_with_memory_limit(
+        &p.server_key,
+        &p.sender,
+        &p.prefix,
+        &p.suffix,
+        &mut bsv_middleware_core::SliceSource::new(&p.beef),
+        p.output_index,
+        p.required,
+        Some(&service),
+        None,
+        Some(16_000_000),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(verified.satoshis, p.required);
+}
+
+#[tokio::test]
+async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door() {
+    let p = duplicating(4_000_000);
+    let lookup = |height: u32| {
+        let answer = p.roots.get(&height).cloned().ok_or_else(|| "none".to_string());
+        async move { answer }
+    };
+    assert_eq!(
+        bsv_middleware_cloudflare::verify_brc29_payment_with_header_lookup(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &p.beef,
+            p.output_index,
+            p.required,
+            lookup,
+        )
+        .await
+        .unwrap(),
+        p.required
+    );
+}

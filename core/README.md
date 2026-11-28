@@ -7,10 +7,10 @@ rules to its runtime; `bsv-middleware-cloudflare` 0.7.0 is the Cloudflare Worker
 ## Install
 
 ```toml
-bsv-middleware-core = "0.4.4"
+bsv-middleware-core = "0.4.5"
 ```
 
-The SDK floor is bsv-rs 0.8.12 (caret, since core 0.4.4); core 0.4.0 provides a source API and an optional work limit.
+The SDK floor is bsv-rs 0.8.14 (caret, since core 0.4.5); core 0.4.0 provides a source API and an optional work limit.
 A script declining under a work or memory bound is payer-side `Unverifiable` with
 `SpendRefused`, naming the decline and input (400 `ERR_PAYMENT_INVALID` in the adapter).
 The crates set no bound themselves. The SDK's `MerklePath` refuses a lone hashed leaf
@@ -155,7 +155,7 @@ waiting. The kit can show that a store races; it cannot show that a store never 
 and runs it in its own tests:
 
 ```rust,ignore
-// [dev-dependencies] bsv-middleware-core = { version = "0.4.4", features = ["conformance"] }
+// [dev-dependencies] bsv-middleware-core = { version = "0.4.5", features = ["conformance"] }
 let fail = |on: bool| store.fail(on); // the store's fault switch, if it has one
 conformance::prefix_store(&store, "run-1").fault(&fail).run().await.unwrap();
 ```

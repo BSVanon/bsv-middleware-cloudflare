@@ -3,6 +3,13 @@
 All notable changes to `bsv-middleware-core`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## 0.4.5 (adapter 0.7.6) - 2026-11-28
+
+- Every script the payment door runs is held to a per-stack memory budget: `verify_brc29_payment`, `verify_brc29_payment_verified` and `verify_brc29_payment_stream` set bsv-rs's `AsyncStreamVerifier::set_memory_limit` to the new `DEFAULT_STACK_MEMORY_LIMIT`, 8,000,000 bytes, a sixteenth of a 128 MB isolate (bsv-rs advisory GHSA-7vx5-cf5p-5c48). A spend the budget declines is `Unverifiable` with `SpendRefused`, its `why` naming a memory resource bound: the payer's, as a work-limit decline is. `verify_brc29_payment_structural_only` runs no script and is unchanged.
+- Add `verify_brc29_payment_stream_with_memory_limit`, `verify_brc29_payment_stream` with a last `memory_limit: Option<usize>`, for a host under another memory ceiling: `Some(n)` is `n` bytes per stack; `None` is no local budget and means `DEFAULT_STACK_MEMORY_LIMIT`, never bsv-rs's 32,000,000. No existing signature or word changes.
+- The SDK floor moves from `bsv-rs = "0.8.12"` to `bsv-rs = "0.8.14"` (caret), feature lists and Rust 1.88 unchanged. For this door 0.8.14 closes GHSA-7vx5-cf5p-5c48 (with the budget above) and GHSA-56fp-4337-6vfh; see the adapter's changelog for the release's other advisories and the tests.
+- Migration: a lock move to core 0.4.5 (adapter 0.7.6) and bsv-rs 0.8.14. No call shape moves; the 22 vectors are unchanged.
+
 ## 0.4.4 (adapter 0.7.5) - 2026-11-17
 
 - The SDK floor moves from `bsv-rs = "0.8.11"` to `bsv-rs = "0.8.12"` (caret, so a later 0.8 patch resolves), feature lists and Rust 1.88 unchanged. The floor closes GHSA-33fm-jcm5-4m3m (0.8.12): bsv-rs's BEEF linking (`Transaction::from_beef`, `find_atomic_transaction`) gains a heap bound beside its wire bound (`BeefLinkLimits::max_link_heap_bytes`, default 56 MiB). No paid path of this crate links a BEEF: the output check and the subject's txid read the subject alone (`Transaction::from_beef_subject`), and `verify_brc29_payment*` reads through bsv-rs's streaming reader; 0.8.12 changes neither, so no verdict moves. The 22 vectors are unchanged.

@@ -11,7 +11,10 @@
 //! subject's output as the bytes pass. A refusal of the bytes names the
 //! offset and one of the reader's twenty-four kinds
 //! ([`UnverifiableReason::InvalidBeef`]), none of which is a size or a
-//! count. The caller may set a local work bound per input. The primary API takes
+//! count. The caller may set a local work bound per input. Every script run
+//! is held to a per-stack memory budget, [`DEFAULT_STACK_MEMORY_LIMIT`]
+//! unless the host names another
+//! ([`verify_brc29_payment_stream_with_memory_limit`]). The primary API takes
 //! an asynchronous byte source; slice APIs wrap it in bounded chunks.
 //!
 //! # Order of checks ([`verify_brc29_payment`])
@@ -185,6 +188,7 @@ pub async fn verify_brc29_payment<H: HeaderService + ?Sized>(
 /// second time); `Ok(Err(word))` is a refusal in the core's words (never
 /// `Verified`); `Err(fault)` is the host's own fault.
 /// `work_limit` bounds each unproven input; `None` imposes no local budget.
+/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
     server_key: &str,
@@ -211,9 +215,28 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
     .await
 }
 
+/// The per-stack memory budget, in bytes, every script this door runs is held
+/// to unless the host names another: 8,000,000 bytes, a sixteenth of a
+/// 128 MB Workers isolate.
+///
+/// A script's heaviest arithmetic step momentarily holds about 13 times the
+/// bytes on its stack; at a sixteenth of the isolate's memory ceiling that
+/// transient stays near 0.8 of the ceiling (bsv-rs advisory
+/// GHSA-7vx5-cf5p-5c48, which names 8,000,000 bytes for a 128 MB isolate).
+/// bsv-rs's own default, 32,000,000 bytes, is above what an isolate can
+/// afford, so this door never leaves the budget to it. An input whose stack
+/// would pass the budget is declined as a spend refused under a memory
+/// resource bound (the payer's refusal), never a verdict on the script.
+///
+/// Every verifying function of this crate applies it; a host under another
+/// ceiling names its own with [`verify_brc29_payment_stream_with_memory_limit`].
+/// An honest payment's stacks are a small fraction of it.
+pub const DEFAULT_STACK_MEMORY_LIMIT: usize = 8_000_000;
+
 /// Verify a source with an optional local work bound per unproven input.
 /// Source failures are host faults. Missing mining context is server-side,
 /// never evidence that a payer's time lock or coinbase spend is invalid.
+/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + ?Sized>(
     server_key: &str,
@@ -225,6 +248,47 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
     required_satoshis: u64,
     service: Option<&H>,
     work_limit: Option<u64>,
+) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
+    verify_brc29_payment_stream_with_memory_limit(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        source,
+        output_index,
+        required_satoshis,
+        service,
+        work_limit,
+        None,
+    )
+    .await
+}
+
+/// [`verify_brc29_payment_stream`] with the per-stack memory budget named by
+/// the host, for a host whose memory ceiling is not a Workers isolate's
+/// 128 MB: `Some(n)` holds every script to `n` bytes per stack (a sixteenth
+/// of the host's ceiling is the advisory's figure; `n` is passed to bsv-rs
+/// as given); `None` is no local budget and means
+/// [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's own 32,000,000-byte
+/// default. A decline under the budget is
+/// [`Unverifiable`](PaymentVerdict::Unverifiable) with
+/// [`SpendRefused`](UnverifiableReason::SpendRefused), its `why` naming a
+/// memory resource bound: the payer's refusal.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_brc29_payment_stream_with_memory_limit<
+    S: AsyncByteSource,
+    H: HeaderService + ?Sized,
+>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    source: &mut S,
+    output_index: usize,
+    required_satoshis: u64,
+    service: Option<&H>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
 ) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
     // 0. No header service, no verdict: refuse before the bytes are read.
     let Some(service) = service else {
@@ -246,6 +310,7 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
     let context = MiningContext(std::sync::Mutex::new(None));
     let mut reader = AsyncStreamVerifier::new(None);
     reader.set_work_limit(work_limit);
+    reader.set_memory_limit(Some(memory_limit.unwrap_or(DEFAULT_STACK_MEMORY_LIMIT)));
     let verdict = reader
         .run(
             &mut TeeSource {

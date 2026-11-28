@@ -15,7 +15,7 @@ Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no in
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.7.5 / core 0.4.4, both on `bsv-rs = "0.8.12"` (caret, so a later 0.8 patch resolves), Rust 1.88.
+Current release: adapter 0.7.6 / core 0.4.5, both on `bsv-rs = "0.8.14"` (caret, so a later 0.8 patch resolves), Rust 1.88.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build
@@ -218,7 +218,7 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 |---|---|
 | Express auth middleware (reference) | `~/bsv/auth-express-middleware/` |
 | Express payment middleware (reference) | `~/bsv/payment-express-middleware/` |
-| BSV SDK (used for auth, wallet, transaction) | `~/bsv/bsv-rs/` (crates.io: `bsv-rs = "0.8.12"`) |
+| BSV SDK (used for auth, wallet, transaction) | `~/bsv/bsv-rs/` (crates.io: `bsv-rs = "0.8.14"`) |
 | Consumer example | `~/bsv/rust-message-box/` |
 | Agent consumers | `~/bsv/agents/{banana-agent,claude-agent,...}` |
 

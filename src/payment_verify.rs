@@ -130,6 +130,12 @@ use bsv_middleware_core::{
 };
 use serde::Deserialize;
 
+/// The per-stack memory budget every verifying function of this adapter
+/// holds a payment's scripts to unless the host names another: 8,000,000
+/// bytes, a sixteenth of a 128 MB Workers isolate (bsv-rs advisory
+/// GHSA-7vx5-cf5p-5c48). The core's constant, re-exported.
+pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
+
 /// Placeholder header-service base URL: **never a working default.**
 ///
 /// `.invalid` is a reserved top-level domain (RFC 2606) that never resolves.
@@ -891,6 +897,8 @@ pub async fn verify_brc29_payment_verified(
 
 /// Full slice verification with an optional work limit per unproven input.
 /// Read the host var once with [`crate::env::payment_work_limit`] and pass it here.
+/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack;
+/// a host names another with [`verify_brc29_payment_budgeted_with_memory_limit`].
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_budgeted(
     server_key: &str,
@@ -918,6 +926,7 @@ pub async fn verify_brc29_payment_budgeted(
 }
 
 /// Full source verification, including multipart base64 decoded in bounded chunks.
+/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource>(
     server_key: &str,
@@ -930,8 +939,77 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
     header_url: Option<&str>,
     work_limit: Option<u64>,
 ) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
+    verify_brc29_payment_source_with_memory_limit(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        source,
+        output_index,
+        required_satoshis,
+        header_url,
+        work_limit,
+        None,
+    )
+    .await
+}
+
+/// [`verify_brc29_payment_budgeted`] with the per-stack memory budget named
+/// by the host, for a host whose memory ceiling is not a Workers isolate's
+/// 128 MB: `Some(n)` holds every script to `n` bytes per stack; `None` is
+/// no local budget and means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
+/// own 32,000,000-byte default. A spend declined under the budget is
+/// [`PaymentVerifyError::Unverifiable`] with
+/// [`UnverifiableReason::SpendRefused`] (400 `ERR_PAYMENT_INVALID`, the
+/// payer's), as a work-limit decline is.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_brc29_payment_budgeted_with_memory_limit(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    tx_bytes: &[u8],
+    output_index: usize,
+    required_satoshis: u64,
+    header_url: Option<&str>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
+    verify_brc29_payment_source_with_memory_limit(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        &mut bsv_middleware_core::SliceSource::new(tx_bytes),
+        output_index,
+        required_satoshis,
+        header_url,
+        work_limit,
+        memory_limit,
+    )
+    .await
+}
+
+/// [`verify_brc29_payment_source`] with the per-stack memory budget named by
+/// the host; `None` means [`DEFAULT_STACK_MEMORY_LIMIT`] (see
+/// [`verify_brc29_payment_budgeted_with_memory_limit`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_brc29_payment_source_with_memory_limit<
+    S: bsv_middleware_core::AsyncByteSource,
+>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    source: &mut S,
+    output_index: usize,
+    required_satoshis: u64,
+    header_url: Option<&str>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
     let service = UrlHeaderService::resolve(header_url).ok();
-    match bsv_middleware_core::verify_brc29_payment_stream(
+    match bsv_middleware_core::verify_brc29_payment_stream_with_memory_limit(
         server_key,
         sender_identity_key,
         derivation_prefix,
@@ -941,6 +1019,7 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
         required_satoshis,
         service.as_ref(),
         work_limit,
+        memory_limit,
     )
     .await?
     {

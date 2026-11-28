@@ -754,3 +754,196 @@ async fn twelve_ancestors_tip_call_counts() {
         assert_eq!(calls, usize::from(locktime != 0));
     }
 }
+
+/// A payment whose one unproven input spends a lock that builds an element
+/// of `element` bytes (`OP_0 <element> OP_NUM2BIN`) and duplicates it
+/// (`OP_DUP OP_2DROP OP_1`): `2 * element` bytes on one stack at its peak,
+/// then success. The shape of bsv-rs's `transaction_verify_memory_decline_m1118b`,
+/// its element built by the lock so the BEEF stays small.
+fn duplicating(element: u32) -> Payment {
+    const REQUIRED: u64 = 1000;
+    let (server_key, sender, prefix, suffix, derived) = derivation();
+    let mut lock = Script::new();
+    lock.write_opcode(0x00)
+        .write_number(i64::from(element))
+        .write_opcode(0x80)
+        .write_opcode(0x76)
+        .write_opcode(0x6d)
+        .write_opcode(0x51);
+    let locking = lock.to_binary();
+    let parent = serialize(
+        2,
+        &[TxInput {
+            txid: [0xaa; 32],
+            output_index: 0,
+            script: vec![],
+            sequence: u32::MAX,
+        }],
+        &[vec![]],
+        &[TxOutput {
+            satoshis: REQUIRED + 100,
+            script: locking,
+        }],
+        0,
+    );
+    let root = sha256d(&parent);
+    let raw = serialize(
+        2,
+        &[TxInput {
+            txid: root,
+            output_index: 0,
+            script: vec![],
+            sequence: u32::MAX,
+        }],
+        &[vec![]],
+        &[TxOutput {
+            satoshis: REQUIRED,
+            script: derived,
+        }],
+        0,
+    );
+    let mut shown = root;
+    shown.reverse();
+    Payment {
+        server_key,
+        sender,
+        prefix,
+        suffix,
+        beef: beef(&parent, &[raw], 800_000, &root),
+        output_index: 0,
+        required: REQUIRED,
+        roots: HashMap::from([(800_000, to_hex(&shown))]),
+    }
+}
+
+/// Peak `2 * 4_000_001 = 8_000_002` bytes: past the default by two.
+const OVER_THE_DEFAULT: u32 = 4_000_001;
+
+async fn run_with_memory(
+    p: &Payment,
+    memory_limit: Option<usize>,
+) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    bsv_middleware_core::verify_brc29_payment_stream_with_memory_limit(
+        &p.server_key,
+        &p.sender,
+        &p.prefix,
+        &p.suffix,
+        &mut bsv_middleware_core::SliceSource::new(&p.beef),
+        p.output_index,
+        p.required,
+        Some(&service),
+        None,
+        memory_limit,
+    )
+    .await
+}
+
+fn assert_memory_decline(word: &PaymentVerdict) {
+    assert!(
+        matches!(
+            word,
+            PaymentVerdict::Unverifiable {
+                reason: bsv_middleware_core::UnverifiableReason::SpendRefused {
+                    input: Some(0),
+                    ..
+                }
+            }
+        ),
+        "{word:?}"
+    );
+    assert!(!word.is_server_side_unverifiable(), "{word:?}");
+    let reason = word.to_string();
+    assert!(
+        reason.contains("script declined under a memory resource bound")
+            && reason.contains("limit: 8000000"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn the_default_stack_memory_limit_is_a_sixteenth_of_an_isolate() {
+    assert_eq!(bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT, 8_000_000);
+}
+
+#[tokio::test]
+async fn a_spend_past_the_default_memory_budget_is_declined_by_every_door() {
+    let p = duplicating(OVER_THE_DEFAULT);
+    // The existing slice doors, unchanged signatures, the work limit unset or set.
+    for work_limit in [None, Some(u64::MAX)] {
+        assert_memory_decline(&run(&p, work_limit).await.unwrap().unwrap_err());
+    }
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    assert_memory_decline(
+        &bsv_middleware_core::verify_brc29_payment(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &p.beef,
+            p.output_index,
+            p.required,
+            Some(&service),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    // The new door with no local budget is the default, not bsv-rs's 32 MB.
+    assert_memory_decline(&run_with_memory(&p, None).await.unwrap().unwrap_err());
+    assert_memory_decline(
+        &run_with_memory(&p, Some(bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT))
+            .await
+            .unwrap()
+            .unwrap_err(),
+    );
+}
+
+#[tokio::test]
+async fn a_spend_at_the_default_memory_budget_verifies() {
+    // Peak 8,000,000 bytes: at the budget, not past it.
+    let p = duplicating(4_000_000);
+    assert!(verifies(&p, None).await);
+}
+
+#[tokio::test]
+async fn a_budget_the_host_names_larger_admits_the_same_spend() {
+    let p = duplicating(OVER_THE_DEFAULT);
+    for limit in [8_000_002, 16_000_000, 32_000_000] {
+        let verified = run_with_memory(&p, Some(limit)).await.unwrap().unwrap();
+        assert_eq!(verified.satoshis, p.required);
+    }
+    let word = run_with_memory(&p, Some(8_000_001))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        word.to_string()
+            .contains("script declined under a memory resource bound"),
+        "{word}"
+    );
+}
+
+#[tokio::test]
+async fn vectors_keep_their_words_under_the_named_memory_budget() {
+    let doc: Value = serde_json::from_str(VECTORS).unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        if s(case, "stage") == "config" {
+            continue;
+        }
+        let p = vector_payment(case);
+        for limit in [None, Some(1_000_000), Some(32_000_000)] {
+            let word = match run_with_memory(&p, limit).await.unwrap() {
+                Ok(_) => "Verified",
+                Err(ref word) => word.word(),
+            };
+            assert_eq!(word, s(&case["expected"], "word"), "{}", s(case, "name"));
+        }
+    }
+}

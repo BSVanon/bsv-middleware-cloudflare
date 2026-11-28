@@ -185,10 +185,12 @@ pub use payment_claims::{
 };
 pub use payment_verify::{
     accept_verdict, expected_brc29_locking_script, verify_brc29_payment,
-    verify_brc29_payment_budgeted, verify_brc29_payment_output, verify_brc29_payment_source,
-    verify_brc29_payment_structural_only, verify_brc29_payment_verdict,
-    verify_brc29_payment_verified, verify_brc29_payment_with_header_lookup, PaymentVerifyError,
-    UrlHeaderService, DEFAULT_CHAINTRACKS_URL,
+    verify_brc29_payment_budgeted, verify_brc29_payment_budgeted_with_memory_limit,
+    verify_brc29_payment_output, verify_brc29_payment_source,
+    verify_brc29_payment_source_with_memory_limit, verify_brc29_payment_structural_only,
+    verify_brc29_payment_verdict, verify_brc29_payment_verified,
+    verify_brc29_payment_with_header_lookup, PaymentVerifyError, UrlHeaderService,
+    DEFAULT_CHAINTRACKS_URL, DEFAULT_STACK_MEMORY_LIMIT,
 };
 pub use storage::do_session::{AuthSessionStore, DoSessionStorage};
 pub use storage::{
