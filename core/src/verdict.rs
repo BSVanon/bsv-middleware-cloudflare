@@ -16,11 +16,14 @@
 //! ruling of 2026-10-09 on the no-root class). The core never serves on it,
 //! and neither may a host.
 //!
-//! No word and no reason is a size or a count: a valid payment of any size
-//! is read, and a refusal is for invalid bytes only, named by offset and
-//! kind (the posture of 2026-10-09, "a BEEF of any size").
+//! No word and no reason is a count. A refusal of the bytes is for invalid
+//! bytes, named by offset and kind.
 //!
-//! One reason is not a verdict at all: [`UnverifiableReason::MemoryNotJudged`],
+//! Two reasons are not a verdict at all. [`UnverifiableReason::SizeNotJudged`]:
+//! the payment is longer than the most this host reads of a payment, and
+//! the door refused it before reading it (a bound of the host, not a rule of
+//! the chain); a host asks [`PaymentVerdict::is_size_decline`].
+//! [`UnverifiableReason::MemoryNotJudged`]:
 //! the host declined memory for a script while it ran (a bound of the host,
 //! not a rule of the chain). It names the unproven transaction (the payment
 //! itself or one of its ancestors) and the input whose script it was, and
@@ -66,10 +69,11 @@ pub enum PaymentVerdict {
 
 /// Why a payment is [`PaymentVerdict::Unverifiable`].
 ///
-/// No reason is a size or a count: a payment is refused for what its bytes
-/// say, never for how many they are. [`MemoryNotJudged`](Self::MemoryNotJudged)
-/// names the host's memory bound, under which a script was declined memory
-/// while it ran, not a size of the payment, and is no verdict on it.
+/// No reason is a count: a payment is refused for what its bytes say.
+/// [`SizeNotJudged`](Self::SizeNotJudged) names the most this host reads of
+/// a payment, and [`MemoryNotJudged`](Self::MemoryNotJudged) the host's
+/// memory bound, under which a script was declined memory while it ran:
+/// both are bounds of the host, and neither is a verdict on the payment.
 ///
 /// Non-exhaustive: a reason may be added in a minor release, so a match on
 /// it carries a catch-all arm. The six words of [`PaymentVerdict`] are the
@@ -158,6 +162,23 @@ pub enum UnverifiableReason {
         /// The bytes the refused step would have needed.
         attempted: u64,
     },
+    /// NOT JUDGED: the payment is longer than the most this host reads of a
+    /// payment, `budget` bytes
+    /// ([`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
+    /// unless the host named another), and the door refused it before it
+    /// parsed or verified any of it. The bound is a bound of this host, not
+    /// a rule of the chain, so this is no verdict on the payment. The door
+    /// keeps nothing of a refused payment. A refusal, never served, never server-side;
+    /// [`is_size_decline`](Self::is_size_decline) names it. Its text is the
+    /// description a host gives the payer.
+    SizeNotJudged {
+        /// The payment's length in bytes, where the door knows it (a door
+        /// that takes a slice); `None` where the door read no further than
+        /// `budget` plus one byte of a source.
+        size: Option<u64>,
+        /// The most this door reads of a payment, in bytes.
+        budget: u64,
+    },
     /// The bytes are not a BEEF the output check can read (the offline
     /// output check, which reads the subject transaction). The payer's side.
     MalformedTransaction(String),
@@ -233,6 +254,14 @@ impl UnverifiableReason {
     pub fn is_memory_decline(&self) -> bool {
         matches!(self, Self::MemoryNotJudged { .. })
     }
+
+    /// `true` for [`SizeNotJudged`](Self::SizeNotJudged) alone: the payment
+    /// is longer than the most this host reads of a payment, and was not
+    /// judged. A host answers it as its own "not judged" (the adapter: 413
+    /// `ERR_PAYMENT_SIZE`), never as a payment the payer must discard.
+    pub fn is_size_decline(&self) -> bool {
+        matches!(self, Self::SizeNotJudged { .. })
+    }
 }
 
 impl fmt::Display for UnverifiableReason {
@@ -270,6 +299,16 @@ impl fmt::Display for UnverifiableReason {
                 write!(
                     f,
                     ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+                )
+            }
+            Self::SizeNotJudged { size, budget } => {
+                match size {
+                    Some(size) => write!(f, "Not judged: this payment is {size} bytes, and this host reads at most {budget} bytes of a payment")?,
+                    None => write!(f, "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment")?,
+                }
+                write!(
+                    f,
+                    ": a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
                 )
             }
             Self::MalformedTransaction(e) => write!(f, "payment transaction unreadable: {e}"),
@@ -359,6 +398,17 @@ impl PaymentVerdict {
         matches!(
             self,
             PaymentVerdict::Unverifiable { reason } if reason.is_memory_decline()
+        )
+    }
+
+    /// `true` for an [`Unverifiable`](Self::Unverifiable) whose reason is
+    /// [`UnverifiableReason::SizeNotJudged`]: the payment is longer than the
+    /// most this host reads of a payment, not judged; not a verdict on the
+    /// payment. `false` for every other word.
+    pub fn is_size_decline(&self) -> bool {
+        matches!(
+            self,
+            PaymentVerdict::Unverifiable { reason } if reason.is_size_decline()
         )
     }
 }
@@ -547,6 +597,10 @@ mod tests {
                 budget: 10,
                 attempted: 11,
             },
+            UnverifiableReason::SizeNotJudged {
+                size: Some(11),
+                budget: 10,
+            },
             UnverifiableReason::MalformedTransaction("x".into()),
             UnverifiableReason::NoTransaction,
             UnverifiableReason::OutputMissing {
@@ -651,6 +705,27 @@ mod tests {
             reason: lookup_failed()
         }
         .is_memory_decline());
+        let size = PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::SizeNotJudged {
+                size: Some(614_401),
+                budget: 614_400,
+            },
+        };
+        assert!(size.is_size_decline() && size.is_refused());
+        assert!(!size.is_memory_decline() && !size.is_server_side_unverifiable());
+        assert!(!decline.is_size_decline());
+        assert_eq!(
+            size.to_string(),
+            "Payment not verified: Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+        );
+        assert_eq!(
+            UnverifiableReason::SizeNotJudged {
+                size: None,
+                budget: 614_400,
+            }
+            .to_string(),
+            "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+        );
         let s = UnverifiableReason::NoProof { txid: "cd".into() }.to_string();
         assert!(s.contains("cd") && s.contains("no merkle proof"), "{s}");
         let s = UnverifiableReason::OutputMissing {

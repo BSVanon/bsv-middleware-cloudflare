@@ -7,10 +7,11 @@ rules to its runtime; `bsv-middleware-cloudflare` 0.7.0 is the Cloudflare Worker
 ## Install
 
 ```toml
-bsv-middleware-core = "0.4.5"
+bsv-middleware-core = "0.4.6"
 ```
 
 The SDK floor is bsv-rs 0.8.14 (caret, since core 0.4.5); core 0.4.0 provides a source API and an optional work limit.
+Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment (below).
 A script declining under a work bound is payer-side `Unverifiable` with
 `SpendRefused`, naming the decline and input (400 `ERR_PAYMENT_INVALID` in the adapter).
 The crates set no work bound themselves; every script is held to
@@ -59,6 +60,52 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
 }
 ```
 
+### A payment longer than this host reads: not judged
+
+Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a
+payment, the BEEF or transaction as bytes, and refuses a longer one before it parses or
+verifies any of it. A Worker's isolate is memory-limited, and a door bounds what it reads.
+A door that takes a slice compares its length
+before any reader is built; `verify_brc29_payment_stream` counts the bytes as it pulls
+them from the source and pulls no further once it holds one byte past the figure, so no
+reader and no tap sees a byte past it. A host that needs another figure names it with
+`verify_brc29_payment_stream_with_limits` (`verify_brc29_payment_stream_with_memory_limit`
+with a last `payment_bytes_limit: Option<usize>`; `None` means the default).
+
+The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's. An ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+
+The answer is `Unverifiable` with `UnverifiableReason::SizeNotJudged { size, budget }`
+(`size` where the door knows it: a slice's length; `None` at a source door);
+`PaymentVerdict::is_size_decline()` names it, and its text is the description, one
+sentence:
+
+> Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of
+> a payment: a bound of this host, not a rule of the chain, and no verdict on the payment.
+> Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller
+> after the next block.
+
+(With the size not known: "this payment is more than 614400 bytes, the most this host
+reads of a payment", the rest the same.) The adapter answers it 413 `ERR_PAYMENT_SIZE`.
+A host on the core answers and counts it beside the memory arm, before any catch-all:
+
+```rust,ignore
+if let PaymentVerdict::Unverifiable { reason } = &verdict {
+    if let UnverifiableReason::SizeNotJudged { size, budget } = reason {
+        let at = size.map_or_else(|| "none".to_string(), |s| s.to_string());
+        log::warn!("payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size={at} budget={budget} payer={sender_identity_key}");
+        let mut body = serde_json::json!({
+            "code": "ERR_PAYMENT_SIZE",
+            "description": reason.to_string(),
+            "budget": budget,
+        });
+        if let Some(size) = size {
+            body["size"] = serde_json::json!(size);
+        }
+        return respond(413, body);
+    }
+}
+```
+
 The SDK's `MerklePath` refuses a lone hashed leaf at a nonzero offset; the
 payment refusal is payer-side and names the offset.
 LOW's tower, the relay's door, Zanaadu's door and wallet-infra should follow
@@ -99,25 +146,9 @@ past from its ancestry. Mainnet and testnet activation heights follow the SV
 node's chain parameters. No candidate block time is guessed before CSV:
 pre-CSV time locks decline without explicit context from a custom service.
 
-Native release memory baseline on bsv-rs 0.5.0 (bytes):
-
-| Unproven hops | BEEF body | Adapter/core payment path peak | SDK reader alone peak |
-| --- | ---: | ---: | ---: |
-| 16 | 16,001,286 | 7,080,245 | 6,984,599 |
-| 64 | 64,004,742 | 7,109,677 | 7,012,711 |
-| 128 | 128,009,350 | 7,114,117 | 7,012,711 |
-
-All bodies verify. These are incremental native heap peaks above the caller's
-already-owned body, not total Worker memory or a multipart runtime measurement.
-Each hop has the same 1,000,005-byte unlocking script; the payment path receives
-64 KiB chunks. All peaks are below 8 MB, and the largest body's peaks are within
-0.5 percent of the smallest's (the test requires within 10 percent for both paths).
-The release witness proves independence from body size at these points; its floor
-is the largest transaction plus reader/index overhead. This replaces the design's
-guessed below-4-MB bound under the captain's ruling. The prior lane measured the
-64-hop SDK peak as 7,013,135 bytes; this witness samples before the validity assertion.
-The 30 MB multipart `wrangler dev` WrongScript witness and adapter 0.5.2 control
-are deferred to test-agent in the fleet wave.
+The door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment. The release witness
+`core/tests/stream_memory.rs` (ignored by default) runs the SDK's streaming reader alone over BEEF bodies of 16, 64 and
+128 MB, and expects the door to answer each of them `SizeNotJudged` at the default.
 
 ## What it decides
 
@@ -134,10 +165,10 @@ pub enum PaymentVerdict {
 }
 ```
 
-**A BEEF of any size.** A valid payment is never refused for its size or its counts (the owner's ruling of
-2026-10-09): the payment is read once through the streaming reader of bsv-rs 0.5 (0.5.0 at least;
-`transaction::verify_stream`), one element in hand, the scripts run; a refusal of the bytes names the offset and the
-reader's kind. No size bound lives here; the caller may bound work per input.
+**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read once through the
+streaming reader of bsv-rs 0.5 (0.5.0 at least; `transaction::verify_stream`), one element in hand, the scripts run; a
+refusal of the bytes names the offset and the reader's kind. A longer one is `SizeNotJudged` (above). No count bound
+lives here; the caller may bound work per input.
 
 `verify_brc29_payment` runs, in order: the service gate (`None` is `NoHeaderService`, fail closed, before the bytes
 are read); the reader (a valid BEEF whose unproven transactions spend the parent outputs it carries; invalid bytes
@@ -201,7 +232,7 @@ waiting. The kit can show that a store races; it cannot show that a store never 
 and runs it in its own tests:
 
 ```rust,ignore
-// [dev-dependencies] bsv-middleware-core = { version = "0.4.5", features = ["conformance"] }
+// [dev-dependencies] bsv-middleware-core = { version = "0.4.6", features = ["conformance"] }
 let fail = |on: bool| store.fail(on); // the store's fault switch, if it has one
 conformance::prefix_store(&store, "run-1").fault(&fail).run().await.unwrap();
 ```

@@ -54,9 +54,19 @@ impl PaymentPart {
         &self.bytes[self.transaction_span.clone()]
     }
     /// Decode bounded chunks directly into the reader, never a whole decoded BEEF.
+    ///
+    /// This source is the payment part alone: a verifying door counts its
+    /// decoded bytes as it pulls them and reads no further than its figure
+    /// ([`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
+    /// unless the host names another) plus one byte; the request's other
+    /// parts keep whatever the host allows. At the default figure the source
+    /// hands out exactly the figure's bytes and then one byte, so a door
+    /// reading it pulls at most the figure plus one byte of the payment.
     pub fn transaction(&self) -> PaymentTransaction<'_> {
         PaymentTransaction {
             encoded: self.encoded_transaction(),
+            decoded: Vec::new(),
+            handed: 0,
         }
     }
 }
@@ -64,18 +74,40 @@ impl PaymentPart {
 /// Base64 source borrowed from an authenticated payment part.
 pub struct PaymentTransaction<'a> {
     encoded: &'a [u8],
+    /// Decoded bytes not yet handed out: at most one group of 4,096
+    /// characters' worth (3,072 bytes).
+    decoded: Vec<u8>,
+    /// Decoded bytes handed out so far.
+    handed: usize,
 }
+
+/// Characters of base64 decoded at a time: 3,072 bytes.
+const BASE64_GROUP: usize = 4096;
+
 impl bsv_middleware_core::AsyncByteSource for PaymentTransaction<'_> {
     async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         use base64::Engine;
-        if self.encoded.is_empty() {
-            return Ok(None);
+        if self.decoded.is_empty() {
+            if self.encoded.is_empty() {
+                return Ok(None);
+            }
+            let n = self.encoded.len().min(BASE64_GROUP);
+            self.decoded = base64::engine::general_purpose::STANDARD
+                .decode(&self.encoded[..n])
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            self.encoded = &self.encoded[n..];
         }
-        let n = self.encoded.len().min(4096);
-        let chunk = base64::engine::general_purpose::STANDARD
-            .decode(&self.encoded[..n])
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        self.encoded = &self.encoded[n..];
+        // The default figure falls on a chunk's end, and the byte past it is
+        // a chunk of its own: a door at that figure pulls it and no more.
+        let limit = crate::DEFAULT_PAYMENT_BYTES_LIMIT;
+        let n = match self.handed {
+            handed if handed < limit => self.decoded.len().min(limit - handed),
+            handed if handed == limit => 1,
+            _ => self.decoded.len(),
+        };
+        let rest = self.decoded.split_off(n);
+        let chunk = std::mem::replace(&mut self.decoded, rest);
+        self.handed += chunk.len();
         Ok(Some(chunk))
     }
 }
@@ -139,18 +171,22 @@ fn split_content_type(content_type: &str, bytes: Vec<u8>) -> Result<MultipartPay
         .map_err(|e| malformed(format!("payment JSON: {e}")))?;
     let start = fields.transaction.as_ptr() as usize - bytes.as_ptr() as usize;
     let end = start + fields.transaction.len();
-    // Validate before exposing a source: malformed payment bytes remain payer-side.
+    // Validate before exposing a source: malformed payment bytes remain
+    // payer-side at any figure a host names. Every group is checked, each
+    // into one buffer of a group's decoded bytes, so the source's own decode
+    // never meets a malformed group, however far a door reads.
     use base64::Engine;
     let encoded = fields.transaction.as_bytes();
     if !encoded.len().is_multiple_of(4) {
         return Err(malformed("invalid transaction base64 length"));
     }
-    for (i, chunk) in encoded.chunks(4096).enumerate() {
-        if i * 4096 + chunk.len() < encoded.len() && chunk.contains(&b'=') {
+    let mut group = [0u8; BASE64_GROUP / 4 * 3];
+    for (i, chunk) in encoded.chunks(BASE64_GROUP).enumerate() {
+        if i * BASE64_GROUP + chunk.len() < encoded.len() && chunk.contains(&b'=') {
             return Err(malformed("base64 padding before end"));
         }
         base64::engine::general_purpose::STANDARD
-            .decode(chunk)
+            .decode_slice(chunk, &mut group)
             .map_err(|e| malformed(format!("transaction base64: {e}")))?;
     }
     let prefix = fields.derivation_prefix;
@@ -716,6 +752,245 @@ mod tests {
                 Err(AuthCloudflareError::MalformedPayment(_))
             ));
         }
+    }
+
+    const LIMIT: usize = crate::DEFAULT_PAYMENT_BYTES_LIMIT;
+
+    /// The conformance vector `exact-amount`: its terms, its BEEF and a
+    /// service answering its root.
+    fn exact_amount() -> (serde_json::Value, Vec<u8>) {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../conformance/brc29-payment-vectors.json"))
+                .unwrap();
+        let case = doc["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "exact-amount")
+            .unwrap()
+            .clone();
+        let beef = hex::decode(case["transaction"]["beef_hex"].as_str().unwrap()).unwrap();
+        (case, beef)
+    }
+
+    fn payment_json(case: &serde_json::Value, transaction: &str) -> String {
+        serde_json::json!({
+            "derivationPrefix": case["derivation_prefix"],
+            "derivationSuffix": case["derivation_suffix"],
+            "transaction": transaction,
+        })
+        .to_string()
+    }
+
+    /// A source that counts the bytes a door pulls from it.
+    struct Counting<S> {
+        inner: S,
+        pulled: usize,
+    }
+    impl<S: bsv_middleware_core::AsyncByteSource> bsv_middleware_core::AsyncByteSource for Counting<S> {
+        async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            let chunk = self.inner.next_chunk().await?;
+            if let Some(bytes) = &chunk {
+                self.pulled += bytes.len();
+            }
+            Ok(chunk)
+        }
+    }
+
+    /// The product's own part keeps whatever the host allows: a part three
+    /// times the payment limit beside a small payment, which verifies.
+    #[tokio::test]
+    async fn a_large_product_part_and_a_small_payment_verify() {
+        use base64::Engine;
+        let (case, beef) = exact_amount();
+        let root = case["header_service"]["lookup"]["merkle_root"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let service = bsv_middleware_core::LookupFn(|_: u32| {
+            let root = root.clone();
+            async move { Ok(Some(bsv_middleware_core::MerkleRoot::new(root))) }
+        });
+        let payment = payment_json(
+            &case,
+            &base64::engine::general_purpose::STANDARD.encode(&beef),
+        );
+        let product = vec![0x5a; 3 * LIMIT];
+        let (ct, body) = helper_body(&payment, Some(&product[..]));
+        let split = split_content_type(&ct, body).unwrap();
+        assert_eq!(split.body, product);
+        let part = split.payment.unwrap();
+        let mut source = Counting {
+            inner: part.transaction(),
+            pulled: 0,
+        };
+        let verified = bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+            case["server_private_key"].as_str().unwrap(),
+            case["sender_identity_key"].as_str().unwrap(),
+            part.prefix(),
+            part.suffix(),
+            &mut source,
+            case["output_index"].as_u64().unwrap() as usize,
+            case["required_satoshis"].as_u64().unwrap(),
+            Some(&service),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            verified.satoshis,
+            case["required_satoshis"].as_u64().unwrap()
+        );
+        assert_eq!(source.pulled, beef.len());
+    }
+
+    /// A payment part over the limit is refused after exactly the limit plus
+    /// one decoded bytes of that part; a host that names a larger figure
+    /// reads it on.
+    #[tokio::test]
+    async fn a_payment_part_over_the_limit_is_read_to_the_limit_plus_one() {
+        use base64::Engine;
+        let (case, _) = exact_amount();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * LIMIT]);
+        let (ct, body) = helper_body(&payment_json(&case, &encoded), Some(&b"product"[..]));
+        let part = split_content_type(&ct, body).unwrap().payment.unwrap();
+        let terms = (
+            case["server_private_key"].as_str().unwrap(),
+            case["sender_identity_key"].as_str().unwrap(),
+        );
+        let mut source = Counting {
+            inner: part.transaction(),
+            pulled: 0,
+        };
+        let word = bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+            terms.0,
+            terms.1,
+            part.prefix(),
+            part.suffix(),
+            &mut source,
+            0,
+            1000,
+            Some(&bsv_middleware_core::NoService),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(word.is_size_decline(), "{word:?}");
+        assert_eq!(source.pulled, LIMIT + 1);
+        let error = crate::verify_brc29_payment_source_with_limits(
+            terms.0,
+            terms.1,
+            part.prefix(),
+            part.suffix(),
+            &mut part.transaction(),
+            0,
+            1000,
+            Some("https://headers.example.com"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.response_class(), (413, crate::ERR_PAYMENT_SIZE));
+        let body = error.size_decline_body().unwrap();
+        assert_eq!(body["budget"], LIMIT as u64);
+        assert!(body.get("size").is_none(), "{body}");
+
+        // A figure the host names above the part: the reader reads it (these
+        // zeros are no BEEF, the payer's refusal), past the default figure.
+        let clean = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * LIMIT]);
+        let (ct, body) = helper_body(&payment_json(&case, &clean), None);
+        let part = split_content_type(&ct, body).unwrap().payment.unwrap();
+        let mut source = Counting {
+            inner: part.transaction(),
+            pulled: 0,
+        };
+        let word = bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+            terms.0,
+            terms.1,
+            part.prefix(),
+            part.suffix(),
+            &mut source,
+            0,
+            1000,
+            Some(&bsv_middleware_core::NoService),
+            None,
+            None,
+            Some(3 * LIMIT),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(
+                &word,
+                bsv_middleware_core::PaymentVerdict::Unverifiable {
+                    reason: bsv_middleware_core::UnverifiableReason::InvalidBeef { .. }
+                }
+            ),
+            "{word:?}"
+        );
+        assert_eq!(source.pulled, 2 * LIMIT);
+    }
+
+    /// A malformed encoding is the payer's 400 at any figure a host names:
+    /// the split refuses a character no base64 carries wherever it falls,
+    /// inside the groups a door at the default decodes or past them, so a
+    /// door that reads past the default never meets a malformed group.
+    #[tokio::test]
+    async fn a_malformed_encoding_is_the_payers_400_at_any_figure() {
+        use base64::Engine;
+        let (case, _) = exact_amount();
+        let clean = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 2 * LIMIT]);
+        // The first group, the group holding the default's byte plus one,
+        // and a group past every group a door at the default decodes.
+        let at_default = LIMIT / (BASE64_GROUP / 4 * 3) * BASE64_GROUP;
+        for at in [8, at_default + 8, clean.len() - 8] {
+            let mut encoded = clean.clone();
+            encoded.replace_range(at..at + 1, "!");
+            let (ct, body) = helper_body(&payment_json(&case, &encoded), Some(&b"product"[..]));
+            let error = match split_content_type(&ct, body) {
+                Err(error) => error,
+                Ok(_) => panic!("{at}: the split admits a malformed encoding"),
+            };
+            assert!(
+                matches!(error, AuthCloudflareError::MalformedPayment(_)),
+                "{at}: {error:?}"
+            );
+            assert_eq!(error.status_code(), 400, "{at}");
+            assert_eq!(error.error_code(), "ERR_MALFORMED_PAYMENT", "{at}");
+        }
+
+        // The same part well formed, at a figure the host names above it: the
+        // source decodes every group without a fault, past the default, and
+        // the reader judges the bytes (these zeros are no BEEF, the payer's
+        // refusal), never a source fault.
+        let (ct, body) = helper_body(&payment_json(&case, &clean), None);
+        let part = split_content_type(&ct, body).unwrap().payment.unwrap();
+        let error = crate::verify_brc29_payment_source_with_limits(
+            case["server_private_key"].as_str().unwrap(),
+            case["sender_identity_key"].as_str().unwrap(),
+            part.prefix(),
+            part.suffix(),
+            &mut part.transaction(),
+            0,
+            1000,
+            Some("https://headers.example.com"),
+            None,
+            None,
+            Some(3 * LIMIT),
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.is_server_side(), "{error:?}");
+        assert_eq!(error.response_class().0, 400, "{error:?}");
     }
 
     #[test]

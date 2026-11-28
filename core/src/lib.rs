@@ -50,11 +50,15 @@
 //! payer-side reason (invalid bytes, a refused spend, no proof) is a 4xx
 //! (the no-root ruling of 2026-10-09).
 //!
-//! ## A BEEF of any size
+//! ## The payment's bytes
 //!
-//! No count or size bound lives here (the posture of
-//! 2026-10-09): a valid payment of any size is read, one element at a time,
-//! and a refusal is for invalid bytes only, named by offset and kind.
+//! Every verifying door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes
+//! of a payment unless the host names another figure, and refuses a longer
+//! one before it parses any of it
+//! ([`UnverifiableReason::SizeNotJudged`], not judged: a bound of the host,
+//! not a rule of the chain). No count bound lives here: a payment within
+//! the figure is read one element at a time, and a refusal of its bytes is
+//! for invalid bytes, named by offset and kind.
 //!
 //! ## Conformance
 //!
@@ -84,9 +88,10 @@ pub use brc29::{
 };
 pub use header_service::{ChainTip, HeaderService, LookupFn, MerkleRoot, NoService, ServiceError};
 pub use payment_verify::{
-    verify_brc29_payment, verify_brc29_payment_stream,
+    verify_brc29_payment, verify_brc29_payment_stream, verify_brc29_payment_stream_with_limits,
     verify_brc29_payment_stream_with_memory_limit, verify_brc29_payment_structural_only,
-    verify_brc29_payment_verified, AsyncByteSource, SliceSource, DEFAULT_STACK_MEMORY_LIMIT,
+    verify_brc29_payment_verified, AsyncByteSource, SliceSource, DEFAULT_PAYMENT_BYTES_LIMIT,
+    DEFAULT_STACK_MEMORY_LIMIT,
 };
 pub use spv::{check_roots, decide_root, RootDecision, RootsOutcome};
 #[allow(deprecated)]

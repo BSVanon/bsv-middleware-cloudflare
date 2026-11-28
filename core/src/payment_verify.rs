@@ -1,29 +1,38 @@
 //! BRC-29 payment verification before internalize: pays-us-correctly
 //! **and** real-and-confirmable, answered in the six words.
 //!
-//! # A payment of any size
+//! # The payment's bytes
 //!
-//! A valid payment is never refused for its size or its counts (the ruling
-//! of 2026-10-09, "a BEEF of any size"). The payment is read ONCE through
-//! the streaming reader of bsv-rs 0.5 (0.5.0 at least)
-//! ([`bsv_sdk::transaction::verify_stream`]): the reader holds one element
-//! of the BEEF and its index, never the BEEF; a tap beside it notes the
-//! subject's output as the bytes pass. A refusal of the bytes names the
-//! offset and one of the reader's twenty-four kinds
-//! ([`UnverifiableReason::InvalidBeef`]), none of which is a size or a
-//! count. The caller may set a local work bound per input. Every script run
+//! Every door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes of a
+//! payment unless the host names another figure
+//! ([`verify_brc29_payment_stream_with_limits`]), and refuses a longer one
+//! before it parses or verifies any of it:
+//! [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), not judged. A
+//! door that takes a slice compares its length; a door that takes a source
+//! counts the bytes as it pulls them and pulls no further once it holds one
+//! byte past the figure. No reader and no tap sees a byte of a payment past
+//! the figure. A payment within it is read ONCE through the streaming reader
+//! of bsv-rs 0.5 (0.5.0 at least) ([`bsv_sdk::transaction::verify_stream`]):
+//! the reader holds one element of the BEEF and its index; a tap beside it
+//! notes the subject's output as the bytes pass. A refusal of the bytes
+//! names the offset and one of the reader's twenty-four kinds
+//! ([`UnverifiableReason::InvalidBeef`]), none of which is a count. The
+//! caller may set a local work bound per input. Every script run
 //! is held to a per-stack memory budget, [`DEFAULT_STACK_MEMORY_LIMIT`]
 //! unless the host names another
 //! ([`verify_brc29_payment_stream_with_memory_limit`]). The primary API takes
-//! an asynchronous byte source; slice APIs wrap it in bounded chunks.
+//! an asynchronous byte source; slice APIs read the slice in bounded chunks.
 //!
 //! # Order of checks ([`verify_brc29_payment`])
 //!
 //! 0. a header service is configured, else
 //!    [`NoHeaderService`](PaymentVerdict::NoHeaderService), before the bytes
 //!    are read, so a deployment with no header service never looks like one
-//!    that verifies; the server's key derives, else `Err(PaymentFault)`
-//!    (the host's own fault); the sender's key derives, else
+//!    that verifies; the payment is at most the door's figure of bytes,
+//!    else [`Unverifiable`](PaymentVerdict::Unverifiable)
+//!    ([`SizeNotJudged`](UnverifiableReason::SizeNotJudged), not judged),
+//!    before any of it is parsed; the server's key derives, else
+//!    `Err(PaymentFault)` (the host's own fault); the sender's key derives, else
 //!    [`Unverifiable`](PaymentVerdict::Unverifiable)
 //!    ([`KeyDerivation`](UnverifiableReason::KeyDerivation), the payer's);
 //! 1. the bytes are a valid BEEF (V1, V2 or Atomic) by the streaming
@@ -190,7 +199,10 @@ pub async fn verify_brc29_payment<H: HeaderService + ?Sized>(
 /// second time); `Ok(Err(word))` is a refusal in the core's words (never
 /// `Verified`); `Err(fault)` is the host's own fault.
 /// `work_limit` bounds each unproven input; `None` imposes no local budget.
-/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack.
+/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack,
+/// and a slice longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`] is
+/// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged) with its length,
+/// before any reader is built.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
     server_key: &str,
@@ -203,18 +215,97 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
     service: Option<&H>,
     work_limit: Option<u64>,
 ) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
-    verify_brc29_payment_stream(
+    let Some(service) = service else {
+        return Ok(Err(PaymentVerdict::NoHeaderService));
+    };
+    // The slice's length is known: a payment past the figure is refused
+    // before any reader is built.
+    if let Some(word) = size_decline_of_slice(tx_bytes, DEFAULT_PAYMENT_BYTES_LIMIT) {
+        return Ok(Err(word));
+    }
+    read_and_judge(
         server_key,
         sender_identity_key,
         derivation_prefix,
         derivation_suffix,
-        &mut SliceSource::new(tx_bytes),
+        tx_bytes,
         output_index,
         required_satoshis,
         service,
         work_limit,
+        DEFAULT_STACK_MEMORY_LIMIT,
     )
     .await
+}
+
+/// The most a door reads of a payment, in bytes, unless the host names
+/// another figure: 614,400 (600 KiB) of the payment itself, the BEEF or
+/// transaction as bytes, whatever encoding carried it.
+///
+/// A door that takes a payment's bytes from outside reads at most this many
+/// of them, and refuses a longer payment BEFORE it parses or verifies any of
+/// it: [`UnverifiableReason::SizeNotJudged`], not judged, with this figure
+/// as its `budget` and the payment's length as its `size` where the door
+/// knows it. A door that takes a slice compares the slice's length before
+/// any reader is built; a door that takes a source counts the bytes as it
+/// pulls them, stops pulling once it holds one byte past the figure, and
+/// hands no reader and no tap a byte of a payment past it. A Worker's
+/// isolate is memory-limited, and a door bounds what it reads. An ordinary
+/// payment is about a kilobyte (in 727 real payments the median was 1.2 KB
+/// and the largest 434 KB); a host that must read a larger payment names
+/// its figure. The bound is this host's, not a rule of the
+/// chain, and the answer is no verdict on the payment.
+///
+/// The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+///
+/// Every verifying function of this crate applies it; a host that needs
+/// another figure names it with [`verify_brc29_payment_stream_with_limits`].
+pub const DEFAULT_PAYMENT_BYTES_LIMIT: usize = 614_400;
+
+/// `Some(word)` when a slice is longer than `budget`: the size decline, the
+/// slice's length named.
+fn size_decline_of_slice(tx_bytes: &[u8], budget: usize) -> Option<PaymentVerdict> {
+    if tx_bytes.len() <= budget {
+        return None;
+    }
+    Some(PaymentVerdict::Unverifiable {
+        reason: UnverifiableReason::SizeNotJudged {
+            size: Some(tx_bytes.len() as u64),
+            budget: budget as u64,
+        },
+    })
+}
+
+/// The payment's bytes from `source`, at most `budget` of them: `Ok(None)`
+/// once the source gives one byte past `budget`, without pulling again and
+/// without keeping that chunk. The bytes are counted as they are pulled; no
+/// reader or tap sees any of them here. The buffer grows by doubling and is
+/// never reserved past `budget + 1` bytes.
+async fn read_at_most<S: AsyncByteSource>(
+    source: &mut S,
+    budget: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = source.next_chunk().await? {
+        if chunk.len() > budget - bytes.len() {
+            return Ok(None);
+        }
+        reserve_within(&mut bytes, chunk.len(), budget.saturating_add(1));
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
+/// Room in `bytes` for `extra` more, growing by doubling as `Vec` does but
+/// never reserving past `ceiling` bytes in all. The caller keeps
+/// `bytes.len() + extra` at or below `ceiling`.
+fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
+    let need = bytes.len() + extra;
+    if need <= bytes.capacity() {
+        return;
+    }
+    let target = need.max(bytes.capacity().saturating_mul(2)).min(ceiling);
+    bytes.reserve_exact(target - bytes.len());
 }
 
 /// The per-stack memory budget, in bytes, every script this door runs is held
@@ -244,7 +335,9 @@ pub const DEFAULT_STACK_MEMORY_LIMIT: usize = 1_000_000;
 /// Verify a source with an optional local work bound per unproven input.
 /// Source failures are host faults. Missing mining context is server-side,
 /// never evidence that a payer's time lock or coinbase spend is invalid.
-/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack.
+/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack,
+/// and the source is read no further than [`DEFAULT_PAYMENT_BYTES_LIMIT`]
+/// plus one byte ([`verify_brc29_payment_stream_with_limits`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + ?Sized>(
     server_key: &str,
@@ -300,10 +393,100 @@ pub async fn verify_brc29_payment_stream_with_memory_limit<
     work_limit: Option<u64>,
     memory_limit: Option<usize>,
 ) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
+    verify_brc29_payment_stream_with_limits(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        source,
+        output_index,
+        required_satoshis,
+        service,
+        work_limit,
+        memory_limit,
+        None,
+    )
+    .await
+}
+
+/// [`verify_brc29_payment_stream_with_memory_limit`] with the most this door
+/// reads of a payment named by the host as well, for a host that needs
+/// another figure: `Some(n)` reads at most `n` bytes of the payment;
+/// `None` means [`DEFAULT_PAYMENT_BYTES_LIMIT`]. The source is read no
+/// further than the figure plus one byte, counted as the bytes are pulled,
+/// and a longer payment is [`Unverifiable`](PaymentVerdict::Unverifiable)
+/// with [`SizeNotJudged`](UnverifiableReason::SizeNotJudged)
+/// ([`PaymentVerdict::is_size_decline`]; `size` is `None`, the door having
+/// read no further), before any transaction is parsed: no reader is built
+/// and no tap sees a byte of it. A payment within the figure is held in
+/// hand (at most the figure's bytes) and read through the streaming reader.
+/// `memory_limit` is the per-stack budget, as in
+/// [`verify_brc29_payment_stream_with_memory_limit`].
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_brc29_payment_stream_with_limits<
+    S: AsyncByteSource,
+    H: HeaderService + ?Sized,
+>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    source: &mut S,
+    output_index: usize,
+    required_satoshis: u64,
+    service: Option<&H>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+    payment_bytes_limit: Option<usize>,
+) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
     // 0. No header service, no verdict: refuse before the bytes are read.
     let Some(service) = service else {
         return Ok(Err(PaymentVerdict::NoHeaderService));
     };
+    // The payment's bytes, no further than the figure plus one byte, before
+    // any of them is parsed.
+    let budget = payment_bytes_limit.unwrap_or(DEFAULT_PAYMENT_BYTES_LIMIT);
+    let Some(bytes) = read_at_most(source, budget)
+        .await
+        .map_err(|e| PaymentFault::Source(e.to_string()))?
+    else {
+        return Ok(Err(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::SizeNotJudged {
+                size: None,
+                budget: budget as u64,
+            },
+        }));
+    };
+    read_and_judge(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        &bytes,
+        output_index,
+        required_satoshis,
+        service,
+        work_limit,
+        memory_limit.unwrap_or(DEFAULT_STACK_MEMORY_LIMIT),
+    )
+    .await
+}
+
+/// Steps 1 to 5 over a payment within the door's figure: the reader over
+/// the bytes in bounded chunks, the tap, then the roots.
+#[allow(clippy::too_many_arguments)]
+async fn read_and_judge<H: HeaderService + ?Sized>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    tx_bytes: &[u8],
+    output_index: usize,
+    required_satoshis: u64,
+    service: &H,
+    work_limit: Option<u64>,
+    memory_limit: usize,
+) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
     let expected = match derive_expected_script(
         server_key,
         sender_identity_key,
@@ -316,7 +499,6 @@ pub async fn verify_brc29_payment_stream_with_memory_limit<
 
     // 1 + 2. One pass over the bytes: the reader's validity (scripts run,
     //        every root granted for now) and the tap's output check.
-    let memory_limit = memory_limit.unwrap_or(DEFAULT_STACK_MEMORY_LIMIT);
     let mut tap = Tap::new(&expected, output_index, required_satoshis);
     tap.memory_budget = memory_limit as u64;
     let context = MiningContext(std::sync::Mutex::new(None));
@@ -326,7 +508,7 @@ pub async fn verify_brc29_payment_stream_with_memory_limit<
     let verdict = reader
         .run(
             &mut TeeSource {
-                source,
+                source: &mut SliceSource::new(tx_bytes),
                 tap: &mut tap,
                 service,
                 context: &context,
@@ -374,7 +556,9 @@ pub async fn verify_brc29_payment_stream_with_memory_limit<
 /// this function. Every other answer is the full check's own: invalid bytes,
 /// a wrong or short output, a missing proof
 /// ([`NoProof`](UnverifiableReason::NoProof): no BUMP at all is no payment
-/// here either). `Err` is the host's own fault.
+/// here either). A payment longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`] is
+/// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged) before any reader is
+/// built. `Err` is the host's own fault.
 pub fn verify_brc29_payment_structural_only(
     server_key: &str,
     sender_identity_key: &str,
@@ -384,6 +568,9 @@ pub fn verify_brc29_payment_structural_only(
     output_index: usize,
     required_satoshis: u64,
 ) -> Result<PaymentVerdict, PaymentFault> {
+    if let Some(word) = size_decline_of_slice(tx_bytes, DEFAULT_PAYMENT_BYTES_LIMIT) {
+        return Ok(word);
+    }
     let expected = match derive_expected_script(
         server_key,
         sender_identity_key,
@@ -774,6 +961,66 @@ fn describe_refusal(refusal: &Refusal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source giving `total` bytes in chunks of `chunk` bytes.
+    struct Chunks {
+        left: usize,
+        chunk: usize,
+    }
+    impl AsyncByteSource for Chunks {
+        async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            if self.left == 0 {
+                return Ok(None);
+            }
+            let n = self.left.min(self.chunk);
+            self.left -= n;
+            Ok(Some(vec![0u8; n]))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_payment_buffer_never_reserves_past_the_figure_plus_one() {
+        let limit = DEFAULT_PAYMENT_BYTES_LIMIT;
+        for budget in [1, 3_072, 100_000, limit - 1, limit, limit + 1, 921_600] {
+            for chunk in [1, 3_072, 64 * 1024, budget] {
+                // Every step of the growth, at and over the figure.
+                let mut bytes = Vec::new();
+                while bytes.len() < budget {
+                    let extra = chunk.min(budget - bytes.len());
+                    reserve_within(&mut bytes, extra, budget + 1);
+                    assert!(bytes.capacity() >= bytes.len() + extra);
+                    assert!(bytes.capacity() <= budget + 1, "{budget} {chunk}");
+                    bytes.resize(bytes.len() + extra, 0);
+                }
+                if chunk <= 64 * 1024 {
+                    // A payment of exactly the figure is held whole.
+                    let held = read_at_most(
+                        &mut Chunks {
+                            left: budget,
+                            chunk,
+                        },
+                        budget,
+                    )
+                    .await
+                    .unwrap()
+                    .expect("within the figure");
+                    assert_eq!(held.len(), budget);
+                    assert!(held.capacity() <= budget + 1, "{budget} {chunk}");
+                    // One byte past it is refused.
+                    let over = read_at_most(
+                        &mut Chunks {
+                            left: budget + 1,
+                            chunk,
+                        },
+                        budget,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(over.is_none());
+                }
+            }
+        }
+    }
     use crate::brc29::test_support::*;
     use crate::header_service::{MerkleRoot, NoService, ServiceError};
     use bsv_sdk::transaction::beef_stream::{InputRef, OutputRef, TxBody};
@@ -1706,8 +1953,8 @@ mod tests {
     /// A deep honest chain: one proven parent and a few thousand unproven
     /// links, each spending the one before with its empty unlock against
     /// `OP_TRUE`, the last paying us. The reader runs every script and
-    /// answers `Verified`; nothing is refused for the count (T1, "a BEEF
-    /// of any size").
+    /// answers `Verified`; nothing is refused for the count (the chain is
+    /// well within the door's figure of bytes).
     #[tokio::test]
     async fn a_deep_honest_chain_is_verified_whole() {
         const LINKS: usize = 3_000;

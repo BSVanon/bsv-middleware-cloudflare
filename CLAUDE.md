@@ -9,13 +9,14 @@ adapted for the Workers runtime (KV for state, async everywhere, explicit respon
 Since 0.4.0 this is a two-crate workspace: `core/` is `bsv-middleware-core` (the runtime-free rules: no worker,
 no fetch, no KV/DO/D1, no clock; 0.4.1), and the root crate is the Workers adapter over it (0.7.2). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
 Since 0.5.0 the payment is read through bsv-rs 0.4's streaming reader with the scripts run, and nothing is refused
-for its size or its counts (the posture of 2026-10-09, "a BEEF of any size"): no limit, no 413, no `BeefLimits`.
+for its counts. Since 0.7.7 (core 0.4.6) every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400) bytes of a
+payment and refuses a longer one before parsing it: `UnverifiableReason::SizeNotJudged`, 413 `ERR_PAYMENT_SIZE`.
 Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no input is the reader's invalid bytes
 (`InvalidBeef { kind: "NoInputs", .. }` at its leading byte, bsv-stack-lean #58/#59; the same change as
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.7.6 / core 0.4.5, both on `bsv-rs = "0.8.14"` (caret, so a later 0.8 patch resolves), Rust 1.88.
+Current release: adapter 0.7.7 / core 0.4.6, both on `bsv-rs = "0.8.14"` (caret, so a later 0.8 patch resolves), Rust 1.88.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build

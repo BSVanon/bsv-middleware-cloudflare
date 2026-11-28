@@ -184,9 +184,25 @@ pub(crate) fn judge_output(
 /// changes. Bytes that are not a BEEF, or a BEEF that does not carry its
 /// subject as a transaction, are the payer's
 /// [`MalformedTransaction`](UnverifiableReason::MalformedTransaction).
+/// A payment longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
+/// is [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), before any of it
+/// is parsed.
 fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReason> {
+    within_the_figure(tx_bytes)?;
     Transaction::from_beef_subject(tx_bytes, None)
         .map_err(|e| UnverifiableReason::MalformedTransaction(e.to_string()))
+}
+
+/// The size decline of a slice longer than the door's figure, with its length.
+fn within_the_figure(tx_bytes: &[u8]) -> Result<(), UnverifiableReason> {
+    let budget = crate::DEFAULT_PAYMENT_BYTES_LIMIT;
+    if tx_bytes.len() > budget {
+        return Err(UnverifiableReason::SizeNotJudged {
+            size: Some(tx_bytes.len() as u64),
+            budget: budget as u64,
+        });
+    }
+    Ok(())
 }
 
 /// Read the subject txid using the same selection as [`verify_payment_output`]:
@@ -213,7 +229,10 @@ pub fn payment_subject_txid(tx_bytes: &[u8]) -> Result<String, UnverifiableReaso
 /// the server's own key not deriving. Reference rule: the payment is the
 /// named output only, never a search for one that would pay. The subject is
 /// the Atomic BEEF's named transaction, else the last one, read alone (its
-/// input ancestry is not linked).
+/// input ancestry is not linked). A payment longer than
+/// [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT) is
+/// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged) before anything
+/// else is checked.
 pub fn verify_payment_output(
     server_key: &str,
     sender_identity_key: &str,
@@ -223,6 +242,9 @@ pub fn verify_payment_output(
     output_index: usize,
     required_satoshis: u64,
 ) -> Result<PaymentVerdict, PaymentFault> {
+    if let Err(reason) = within_the_figure(tx_bytes) {
+        return Ok(PaymentVerdict::Unverifiable { reason });
+    }
     let expected = match derive_expected_script(
         server_key,
         sender_identity_key,

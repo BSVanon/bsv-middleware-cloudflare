@@ -53,12 +53,15 @@ async fn run(
             let error = bsv_middleware_cloudflare::accept_verdict(word.clone()).unwrap_err();
             assert_eq!(error.is_server_side(), word.is_server_side_unverifiable());
             assert_eq!(error.is_memory_decline(), word.is_memory_decline());
+            assert_eq!(error.is_size_decline(), word.is_size_decline());
             assert_eq!(
                 error.response_class().0,
                 if word.is_server_side_unverifiable() {
                     503
                 } else if word.is_memory_decline() {
                     422
+                } else if word.is_size_decline() {
+                    413
                 } else {
                     400
                 }
@@ -400,13 +403,52 @@ async fn honest_p2pkh_verifies_at_490_and_declines_at_489() {
     assert!(refused.to_string().contains("work resource bound"));
 }
 
+/// [`run`] at a door that names the most it reads of a payment.
+async fn run_reading(
+    p: &Payment,
+    limit: Option<u64>,
+    payment_bytes_limit: Option<usize>,
+) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+        &p.server_key,
+        &p.sender,
+        &p.prefix,
+        &p.suffix,
+        &mut bsv_middleware_core::SliceSource::new(&p.beef),
+        p.output_index,
+        p.required,
+        Some(&service),
+        limit,
+        None,
+        payment_bytes_limit,
+    )
+    .await
+}
+
+/// The hostile body is longer than the default figure (its subject alone
+/// is a megabyte): the default does not read it (413 at the adapter), and a
+/// door that names a figure above it reads it to the work decline.
 #[tokio::test]
 async fn hostile_body_declines_at_one_million() {
     let (p, _) = hostile(10_000);
+    assert!(p.beef.len() > bsv_middleware_cloudflare::DEFAULT_PAYMENT_BYTES_LIMIT);
+    assert!(run(&p, Some(1_000_000))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_size_decline());
+    let figure = Some(2 * 1024 * 1024);
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
         let start = std::time::Instant::now();
-        let word = run(&p, Some(1_000_000)).await.unwrap().unwrap_err();
+        let word = run_reading(&p, Some(1_000_000), figure)
+            .await
+            .unwrap()
+            .unwrap_err();
         best = best.min(start.elapsed());
         assert!(!word.is_server_side_unverifiable());
         let reason = word.to_string();
@@ -427,7 +469,8 @@ async fn hostile_body_declines_at_one_million() {
 #[ignore = "release control: 10,000 original-digest checks take minutes"]
 async fn hostile_body_default_has_no_budget_and_verifies() {
     let (p, _) = hostile(10_000);
-    assert!(verifies(&p, None).await);
+    let figure = Some(2 * 1024 * 1024);
+    assert!(matches!(run_reading(&p, None, figure).await, Ok(Ok(_))));
 }
 
 struct TipService<'a> {
@@ -769,7 +812,6 @@ fn duplicating(element: u32) -> Payment {
 /// Peak `2 * 500_001 = 1_000_002` bytes: past the default by two.
 const OVER_THE_DEFAULT: u32 = 500_001;
 
-
 const HEADERS: Option<&str> = Some("https://headers.example.com");
 
 /// Every adapter door, the existing ones with their signatures unchanged:
@@ -777,10 +819,17 @@ const HEADERS: Option<&str> = Some("https://headers.example.com");
 /// here: a decline, an underpayment and a wrong script are answered first).
 async fn adapter_doors(
     p: &Payment,
-) -> Vec<(&'static str, Result<u64, bsv_middleware_cloudflare::PaymentVerifyError>)> {
+) -> Vec<(
+    &'static str,
+    Result<u64, bsv_middleware_cloudflare::PaymentVerifyError>,
+)> {
     use bsv_middleware_cloudflare as a;
     let lookup = |height: u32| {
-        let answer = p.roots.get(&height).cloned().ok_or_else(|| "none".to_string());
+        let answer = p
+            .roots
+            .get(&height)
+            .cloned()
+            .ok_or_else(|| "none".to_string());
         async move { answer }
     };
     let service = LookupFn(|height| {
@@ -897,7 +946,11 @@ async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_every_adapt
             "{door}: {error:?}"
         );
         assert!(!error.is_server_side(), "{door}");
-        assert_eq!(error.response_class(), (422, "ERR_PAYMENT_MEMORY"), "{door}");
+        assert_eq!(
+            error.response_class(),
+            (422, "ERR_PAYMENT_MEMORY"),
+            "{door}"
+        );
     }
 }
 
@@ -929,8 +982,15 @@ fn assert_not_judged_422(
         (txid, Some(1), resource, 1_000_000, attempted),
         "{door} {resource}"
     );
-    assert!(error.is_memory_decline() && !error.is_server_side(), "{door}");
-    assert_eq!(error.response_class(), (422, "ERR_PAYMENT_MEMORY"), "{door}");
+    assert!(
+        error.is_memory_decline() && !error.is_server_side(),
+        "{door}"
+    );
+    assert_eq!(
+        error.response_class(),
+        (422, "ERR_PAYMENT_MEMORY"),
+        "{door}"
+    );
     let body = error.memory_decline_body().expect(door);
     assert_eq!(body["code"], "ERR_PAYMENT_MEMORY", "{door}");
     assert_eq!(body["resource"], resource, "{door}");
@@ -960,7 +1020,10 @@ async fn each_memory_resource_is_not_judged_422_with_its_body_at_every_adapter_d
             let error = answer.expect_err(door);
             assert_not_judged_422(door, &error, &txid, &resource, attempted);
             if !shown {
-                println!("ERR_PAYMENT_MEMORY body: {}", error.memory_decline_body().unwrap());
+                println!(
+                    "ERR_PAYMENT_MEMORY body: {}",
+                    error.memory_decline_body().unwrap()
+                );
                 shown = true;
             }
         }
@@ -1026,7 +1089,11 @@ async fn a_script_that_judges_false_is_still_the_payers_400_at_every_adapter_doo
             );
             assert!(!error.is_memory_decline(), "{door}");
             assert_eq!(error.memory_decline_body(), None, "{door}");
-            assert_eq!(error.response_class(), (400, "ERR_PAYMENT_INVALID"), "{door}");
+            assert_eq!(
+                error.response_class(),
+                (400, "ERR_PAYMENT_INVALID"),
+                "{door}"
+            );
         }
     }
 }
@@ -1111,7 +1178,11 @@ async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door()
     // Peak 1,000,000 bytes: at the budget, not past it.
     let p = duplicating(500_000);
     let lookup = |height: u32| {
-        let answer = p.roots.get(&height).cloned().ok_or_else(|| "none".to_string());
+        let answer = p
+            .roots
+            .get(&height)
+            .cloned()
+            .ok_or_else(|| "none".to_string());
         async move { answer }
     };
     assert_eq!(
@@ -1271,4 +1342,608 @@ fn memory_declines() -> Vec<(String, Payment, String, u64)> {
         }
     }
     cases
+}
+
+// ─── The payment's bytes: at most DEFAULT_PAYMENT_BYTES_LIMIT ───────────
+
+const LIMIT: usize = bsv_middleware_cloudflare::DEFAULT_PAYMENT_BYTES_LIMIT;
+
+/// A payment of exactly `len` bytes: a proven parent whose output 0 is
+/// `lock` and whose output 1 carries filler (a proven transaction's scripts
+/// are never run), spent by the subject paying output 0 to the derived
+/// script for the quote.
+fn padded_with(lock: Vec<u8>, len: usize) -> Payment {
+    const REQUIRED: u64 = 1000;
+    let (server_key, sender, prefix, suffix, derived) = derivation();
+    let build = |filler: usize| {
+        let parent = serialize(
+            2,
+            &[TxInput {
+                txid: [0xaa; 32],
+                output_index: 0,
+                script: vec![],
+                sequence: u32::MAX,
+            }],
+            &[vec![]],
+            &[
+                TxOutput {
+                    satoshis: REQUIRED + 100,
+                    script: lock.clone(),
+                },
+                TxOutput {
+                    satoshis: 0,
+                    script: vec![0x6a; filler],
+                },
+            ],
+            0,
+        );
+        let root = sha256d(&parent);
+        let raw = serialize(
+            2,
+            &[TxInput {
+                txid: root,
+                output_index: 0,
+                script: vec![],
+                sequence: u32::MAX,
+            }],
+            &[vec![]],
+            &[TxOutput {
+                satoshis: REQUIRED,
+                script: derived.clone(),
+            }],
+            0,
+        );
+        (beef(&parent, &[raw], 800_000, &root), root)
+    };
+    let (first, _) = build(len / 2);
+    let filler = len / 2 + len - first.len();
+    let (bytes, root) = build(filler);
+    assert_eq!(
+        bytes.len(),
+        len,
+        "the filler's length prefix kept its width"
+    );
+    let mut shown = root;
+    shown.reverse();
+    Payment {
+        server_key,
+        sender,
+        prefix,
+        suffix,
+        beef: bytes,
+        output_index: 0,
+        required: REQUIRED,
+        roots: HashMap::from([(800_000, to_hex(&shown))]),
+    }
+}
+
+fn padded(len: usize) -> Payment {
+    padded_with(vec![0x51], len)
+}
+
+/// A source over `bytes` handing out `first` bytes, then chunks of `then`,
+/// that fails the test if it is pulled once it has handed out more than
+/// `LIMIT` bytes: a door reads it no further than the limit plus one byte.
+struct Strict<'a> {
+    bytes: &'a [u8],
+    first: usize,
+    then: usize,
+    given: usize,
+}
+impl<'a> Strict<'a> {
+    fn new(bytes: &'a [u8], first: usize, then: usize) -> Self {
+        Self {
+            bytes,
+            first,
+            then,
+            given: 0,
+        }
+    }
+}
+impl bsv_middleware_core::AsyncByteSource for Strict<'_> {
+    async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        assert!(
+            self.given <= LIMIT,
+            "pulled again after {} bytes: past the limit plus one",
+            self.given
+        );
+        if self.given == self.bytes.len() {
+            return Ok(None);
+        }
+        let want = if self.given == 0 {
+            self.first
+        } else {
+            self.then
+        };
+        let n = want.min(self.bytes.len() - self.given);
+        let chunk = self.bytes[self.given..self.given + n].to_vec();
+        self.given += n;
+        Ok(Some(chunk))
+    }
+}
+
+/// The adapter's doors beyond the nine: the two that name the figure (at
+/// `None`), the output check and the named opt-out.
+async fn more_doors(
+    p: &Payment,
+) -> Vec<(
+    &'static str,
+    Result<u64, bsv_middleware_cloudflare::PaymentVerifyError>,
+)> {
+    use bsv_middleware_cloudflare as a;
+    let (k, s, pre, suf, b, i, r) = (
+        p.server_key.as_str(),
+        p.sender.as_str(),
+        p.prefix.as_str(),
+        p.suffix.as_str(),
+        p.beef.as_slice(),
+        p.output_index,
+        p.required,
+    );
+    vec![
+        (
+            "verify_brc29_payment_budgeted_with_limits(None)",
+            a::verify_brc29_payment_budgeted_with_limits(
+                k, s, pre, suf, b, i, r, HEADERS, None, None, None,
+            )
+            .await
+            .map(|v| v.satoshis),
+        ),
+        (
+            "verify_brc29_payment_source_with_limits(None)",
+            a::verify_brc29_payment_source_with_limits(
+                k,
+                s,
+                pre,
+                suf,
+                &mut bsv_middleware_core::SliceSource::new(b),
+                i,
+                r,
+                HEADERS,
+                None,
+                None,
+                None,
+            )
+            .await
+            .map(|v| v.satoshis),
+        ),
+        (
+            "verify_brc29_payment_output",
+            a::verify_brc29_payment_output(k, s, pre, suf, b, i, r),
+        ),
+        (
+            "verify_brc29_payment_structural_only",
+            a::verify_brc29_payment_structural_only(k, s, pre, suf, b, i, r),
+        ),
+    ]
+}
+
+/// The doors that take a source: the payment's length is not known there.
+fn takes_a_source(door: &str) -> bool {
+    door.starts_with("verify_brc29_payment_source")
+}
+
+/// The decline's one sentence, word for word.
+fn size_description(size: Option<u64>, budget: u64) -> String {
+    let head = match size {
+        Some(size) => format!(
+            "Not judged: this payment is {size} bytes, and this host reads at most {budget} bytes of a payment"
+        ),
+        None => format!(
+            "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment"
+        ),
+    };
+    format!("{head}: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.")
+}
+
+/// The 413 answer of one door: the typed reason, the class, and the body's
+/// fields with the pinned sentence.
+fn assert_not_judged_413(
+    door: &str,
+    error: &bsv_middleware_cloudflare::PaymentVerifyError,
+    size: Option<u64>,
+) {
+    assert!(
+        matches!(
+            error,
+            bsv_middleware_cloudflare::PaymentVerifyError::Unverifiable {
+                reason: bsv_middleware_core::UnverifiableReason::SizeNotJudged { size: named, budget }
+            } if *named == size && *budget == LIMIT as u64
+        ),
+        "{door}: {error:?}"
+    );
+    assert!(
+        error.is_size_decline() && !error.is_memory_decline(),
+        "{door}"
+    );
+    assert!(!error.is_server_side(), "{door}");
+    assert_eq!(error.response_class(), (413, "ERR_PAYMENT_SIZE"), "{door}");
+    assert_eq!(error.memory_decline_body(), None, "{door}");
+    let body = error.size_decline_body().expect(door);
+    assert_eq!(body["code"], "ERR_PAYMENT_SIZE", "{door}");
+    assert_eq!(body["budget"], LIMIT as u64, "{door}");
+    assert_eq!(
+        body["description"],
+        size_description(size, LIMIT as u64),
+        "{door}"
+    );
+    match size {
+        Some(size) => {
+            assert_eq!(body["size"], size, "{door}");
+            assert_eq!(body.as_object().unwrap().len(), 4, "{door}: {body}");
+        }
+        None => {
+            assert!(body.get("size").is_none(), "{door}: {body}");
+            assert_eq!(body.as_object().unwrap().len(), 3, "{door}: {body}");
+        }
+    }
+    let lower = body["description"].as_str().unwrap().to_lowercase();
+    for word in ["invalid", "bad", "malformed", "rejected"] {
+        assert!(!lower.contains(word), "{door} {word}");
+    }
+}
+
+#[test]
+fn the_default_payment_bytes_limit_is_600_kib_and_the_cores() {
+    assert_eq!(LIMIT, 614_400);
+    assert_eq!(LIMIT, bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT);
+    assert_eq!(
+        bsv_middleware_cloudflare::ERR_PAYMENT_SIZE,
+        "ERR_PAYMENT_SIZE"
+    );
+}
+
+/// Exactly the limit: every door reads the payment to its output (one
+/// satoshi short of the quote, so the URL doors are answered before any root
+/// is asked), and the lookup doors verify it at the quote.
+#[tokio::test]
+async fn a_payment_of_exactly_the_limit_is_read_to_its_output_at_every_adapter_door() {
+    use bsv_middleware_cloudflare::PaymentVerifyError;
+    let mut p = padded(LIMIT);
+    p.required += 1;
+    let mut doors = adapter_doors(&p).await;
+    assert_eq!(doors.len(), 9);
+    doors.extend(more_doors(&p).await);
+    for (door, answer) in doors {
+        let error = answer.expect_err(door);
+        if door == "verify_brc29_payment_structural_only" || door == "verify_brc29_payment_output" {
+            assert!(
+                matches!(error, PaymentVerifyError::Underpaid { .. }),
+                "{door}: {error:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(
+                error,
+                PaymentVerifyError::Underpaid {
+                    satoshis: 1000,
+                    required: 1001
+                }
+            ),
+            "{door}: {error:?}"
+        );
+    }
+    p.required -= 1;
+    let lookup = |height: u32| {
+        let answer = p
+            .roots
+            .get(&height)
+            .cloned()
+            .ok_or_else(|| "none".to_string());
+        async move { answer }
+    };
+    assert_eq!(
+        bsv_middleware_cloudflare::verify_brc29_payment_with_header_lookup(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &p.beef,
+            p.output_index,
+            p.required,
+            lookup,
+        )
+        .await
+        .unwrap(),
+        1000
+    );
+    assert!(matches!(run(&p, None).await, Ok(Ok(_))));
+    assert_eq!(
+        bsv_middleware_cloudflare::verify_brc29_payment_structural_only(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &p.beef,
+            p.output_index,
+            p.required,
+        )
+        .unwrap(),
+        1000
+    );
+}
+
+#[tokio::test]
+async fn one_byte_over_the_limit_is_not_judged_413_at_every_adapter_door() {
+    let p = padded(LIMIT + 1);
+    let doors = adapter_doors(&p).await;
+    assert_eq!(doors.len(), 9);
+    let mut shown = false;
+    for (door, answer) in doors.into_iter().chain(more_doors(&p).await) {
+        let error = answer.expect_err(door);
+        let size = (!takes_a_source(door)).then_some(LIMIT as u64 + 1);
+        assert_not_judged_413(door, &error, size);
+        if !shown {
+            println!(
+                "ERR_PAYMENT_SIZE body: {}",
+                error.size_decline_body().unwrap()
+            );
+            shown = true;
+        }
+    }
+}
+
+/// Bytes a reader would refuse at offset 0, and a spend a reader would
+/// decline memory for, one byte over: every door answers 413, so no reader
+/// read them and no script ran.
+#[tokio::test]
+async fn over_the_limit_no_reader_is_built_at_any_adapter_door() {
+    let mut garbage = padded(LIMIT + 1);
+    garbage.beef = vec![0xff; LIMIT + 1];
+    let mut lock = Script::new();
+    lock.write_opcode(0x00)
+        .write_number(i64::from(OVER_THE_DEFAULT))
+        .write_opcode(0x80)
+        .write_opcode(0x76)
+        .write_opcode(0x6d)
+        .write_opcode(0x51);
+    let declining = padded_with(lock.to_binary(), LIMIT + 1);
+    for p in [&garbage, &declining] {
+        for (door, answer) in adapter_doors(p)
+            .await
+            .into_iter()
+            .chain(more_doors(p).await)
+        {
+            let error = answer.expect_err(door);
+            let size = (!takes_a_source(door)).then_some(LIMIT as u64 + 1);
+            assert_not_judged_413(door, &error, size);
+        }
+    }
+}
+
+/// The adapter's source doors pull no further than the limit plus one byte:
+/// the strict source fails the test if it is pulled once it has handed out
+/// more.
+#[tokio::test]
+async fn the_adapter_source_doors_read_no_further_than_the_limit_plus_one() {
+    use bsv_middleware_cloudflare as a;
+    let p = padded(LIMIT);
+    let bytes = vec![0xff; 3 * LIMIT];
+    for (first, then) in [(LIMIT, 1), (64 * 1024, 64 * 1024), (1_000_003, 1_000_003)] {
+        let answers = vec![
+            (
+                "verify_brc29_payment_source",
+                a::verify_brc29_payment_source(
+                    &p.server_key,
+                    &p.sender,
+                    &p.prefix,
+                    &p.suffix,
+                    &mut Strict::new(&bytes, first, then),
+                    p.output_index,
+                    p.required,
+                    HEADERS,
+                    None,
+                )
+                .await,
+            ),
+            (
+                "verify_brc29_payment_source_with_memory_limit(None)",
+                a::verify_brc29_payment_source_with_memory_limit(
+                    &p.server_key,
+                    &p.sender,
+                    &p.prefix,
+                    &p.suffix,
+                    &mut Strict::new(&bytes, first, then),
+                    p.output_index,
+                    p.required,
+                    HEADERS,
+                    None,
+                    None,
+                )
+                .await,
+            ),
+            (
+                "verify_brc29_payment_source_with_limits(None)",
+                a::verify_brc29_payment_source_with_limits(
+                    &p.server_key,
+                    &p.sender,
+                    &p.prefix,
+                    &p.suffix,
+                    &mut Strict::new(&bytes, first, then),
+                    p.output_index,
+                    p.required,
+                    HEADERS,
+                    None,
+                    None,
+                    None,
+                )
+                .await,
+            ),
+        ];
+        for (door, answer) in answers {
+            assert_not_judged_413(door, &answer.expect_err(door), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_figure_the_host_names_larger_admits_the_same_payment_at_the_adapter() {
+    use bsv_middleware_cloudflare::PaymentVerifyError;
+    // One satoshi short of the quote: read to its output, before any root.
+    let mut p = padded(LIMIT + 1);
+    p.required += 1;
+    for figure in [LIMIT + 1, 2 * LIMIT] {
+        let error = bsv_middleware_cloudflare::verify_brc29_payment_budgeted_with_limits(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &p.beef,
+            p.output_index,
+            p.required,
+            HEADERS,
+            None,
+            None,
+            Some(figure),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, PaymentVerifyError::Underpaid { .. }),
+            "{figure}: {error:?}"
+        );
+        let error = bsv_middleware_cloudflare::verify_brc29_payment_source_with_limits(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &mut bsv_middleware_core::SliceSource::new(&p.beef),
+            p.output_index,
+            p.required,
+            HEADERS,
+            None,
+            None,
+            Some(figure),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, PaymentVerifyError::Underpaid { .. }),
+            "{figure}: {error:?}"
+        );
+    }
+    // At the default, named or not, the same payment is not judged.
+    for figure in [None, Some(LIMIT)] {
+        let error = bsv_middleware_cloudflare::verify_brc29_payment_budgeted_with_limits(
+            &p.server_key,
+            &p.sender,
+            &p.prefix,
+            &p.suffix,
+            &p.beef,
+            p.output_index,
+            p.required,
+            HEADERS,
+            None,
+            None,
+            figure,
+        )
+        .await
+        .unwrap_err();
+        assert_not_judged_413("budgeted_with_limits", &error, Some(LIMIT as u64 + 1));
+    }
+    // At the quote, through the lookup the adapter's slice doors share with
+    // the core: Verified under the larger figure.
+    p.required -= 1;
+    assert_eq!(
+        run_reading(&p, None, Some(LIMIT + 1))
+            .await
+            .unwrap()
+            .unwrap()
+            .satoshis,
+        1000
+    );
+}
+
+/// Every other answer is as it was: a memory decline 422, a false script
+/// 400, a misconfigured header service 500 before the bytes, the
+/// server-side 503.
+#[tokio::test]
+async fn every_other_answer_is_unchanged_at_the_adapter() {
+    use bsv_middleware_cloudflare::PaymentVerifyError;
+    let mut lock = Script::new();
+    lock.write_opcode(0x00)
+        .write_number(i64::from(OVER_THE_DEFAULT))
+        .write_opcode(0x80)
+        .write_opcode(0x76)
+        .write_opcode(0x6d)
+        .write_opcode(0x51);
+    let declining = padded_with(lock.to_binary(), LIMIT);
+    for (door, answer) in adapter_doors(&declining).await {
+        let error = answer.expect_err(door);
+        assert_eq!(
+            error.response_class(),
+            (422, "ERR_PAYMENT_MEMORY"),
+            "{door}"
+        );
+        assert_eq!(error.size_decline_body(), None, "{door}");
+    }
+    let false_script = padded_with(vec![0x00], LIMIT);
+    for (door, answer) in adapter_doors(&false_script).await {
+        let error = answer.expect_err(door);
+        assert_eq!(
+            error.response_class(),
+            (400, "ERR_PAYMENT_INVALID"),
+            "{door}"
+        );
+        assert!(!error.is_size_decline(), "{door}");
+    }
+    // No usable header service is the host's 500 before the bytes, over the
+    // limit too.
+    let over = padded(LIMIT + 1);
+    let error = bsv_middleware_cloudflare::verify_brc29_payment_budgeted_with_limits(
+        &over.server_key,
+        &over.sender,
+        &over.prefix,
+        &over.suffix,
+        &over.beef,
+        over.output_index,
+        over.required,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, PaymentVerifyError::NoHeaderService),
+        "{error:?}"
+    );
+    // A header the service cannot answer: the server-side 503.
+    let p = padded(LIMIT);
+    let error = bsv_middleware_cloudflare::verify_brc29_payment_with_header_lookup(
+        &p.server_key,
+        &p.sender,
+        &p.prefix,
+        &p.suffix,
+        &p.beef,
+        p.output_index,
+        p.required,
+        |_: u32| async { Err::<String, String>("down".to_string()) },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.response_class(),
+        (503, "ERR_HEADER_SERVICE_UNAVAILABLE")
+    );
+}
+
+#[tokio::test]
+async fn vectors_keep_their_words_under_the_payment_bytes_limit_at_the_adapter() {
+    let doc: Value = serde_json::from_str(VECTORS).unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        if s(case, "stage") == "config" {
+            continue;
+        }
+        let p = vector_payment(case);
+        for figure in [None, Some(LIMIT), Some(4 * LIMIT)] {
+            let word = match run_reading(&p, None, figure).await.unwrap() {
+                Ok(_) => "Verified",
+                Err(ref word) => word.word(),
+            };
+            assert_eq!(word, s(&case["expected"], "word"), "{}", s(case, "name"));
+        }
+    }
 }

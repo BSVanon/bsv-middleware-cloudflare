@@ -175,7 +175,13 @@ pub enum PaymentResult {
 ///    reason) is refused with 503 `ERR_HEADER_SERVICE_UNAVAILABLE` and the
 ///    quote kept (fail-closed, 0.4.0: nothing is served on an unchecked
 ///    root; the client retries the same payment later). `satoshis_paid` is
-///    the amount read, not the price.
+///    the amount read, not the price. A payment longer than
+///    [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
+///    bytes (counted from the base64's length, before it is decoded) is not
+///    judged: 413 `ERR_PAYMENT_SIZE` with the body of
+///    [`PaymentVerifyError::size_decline_body`](crate::PaymentVerifyError::size_decline_body),
+///    the quote kept, the prefix not consumed, the wallet not called, one
+///    `payment.not_judged` line logged.
 ///
 ///    This path runs no SPV of its own: output 0's script and amount are
 ///    checked here, and nothing on this path checks the transaction's
@@ -359,6 +365,11 @@ enum PaymentDecision {
     /// consumed, the wallet not called; the client retries the same payment
     /// later ([`PaymentResult::Failed`]).
     HeaderServiceUnavailable { description: String },
+    /// The payment is longer than the most this host reads of a payment →
+    /// 413 `ERR_PAYMENT_SIZE`, not judged, the quote kept: no fresh
+    /// challenge, the prefix not consumed, the wallet not called
+    /// ([`PaymentResult::Failed`]).
+    SizeNotJudged { size: Option<u64>, budget: u64 },
     /// Wallet accepted → [`PaymentResult::Verified`]; `satoshis_paid` is
     /// read from the paying output.
     Verified { satoshis_paid: u64, tx: String },
@@ -380,6 +391,8 @@ enum OutputJudgement {
     /// not be checked, so nothing is served (fail-closed); the client
     /// retries the same payment once the service answers.
     HeaderServiceUnavailable { description: String },
+    /// 413 `ERR_PAYMENT_SIZE`, not judged, the quote kept; the prefix is kept.
+    SizeNotJudged { size: Option<u64>, budget: u64 },
 }
 
 /// The wire pair for a root the header service could not check: a 503, the
@@ -425,6 +438,9 @@ fn judge_paying_output(
         // A root that could not be checked is not evidence: refused, as the
         // server's transient condition (503) with the quote kept, never
         // served and never blamed on the client (fail-closed, 0.4.0).
+        Ok(PaymentVerdict::Unverifiable {
+            reason: bsv_middleware_core::UnverifiableReason::SizeNotJudged { size, budget },
+        }) => OutputJudgement::SizeNotJudged { size, budget },
         Ok(verdict @ PaymentVerdict::Unverifiable { .. })
             if verdict.is_server_side_unverifiable() =>
         {
@@ -530,6 +546,19 @@ where
         return Ok(PaymentDecision::InvalidPrefix);
     }
 
+    // The payment's bytes, counted from the base64's length before any of it
+    // is decoded: a payment longer than the most this host reads is not
+    // judged, before anything is claimed or handed to the wallet.
+    let budget = crate::DEFAULT_PAYMENT_BYTES_LIMIT;
+    let size = base64_decoded_len(&payment.transaction);
+    if size > budget {
+        return Ok(size_not_judged(
+            Some(size as u64),
+            budget as u64,
+            &auth_context.identity_key,
+        ));
+    }
+
     // Decode the transaction BEFORE consuming the prefix — a
     // malformed payload must not burn the client's derivation prefix.
     let tx_bytes = from_base64(&payment.transaction).map_err(|_| {
@@ -564,6 +593,9 @@ where
         }
         OutputJudgement::HeaderServiceUnavailable { description } => {
             return Ok(PaymentDecision::HeaderServiceUnavailable { description })
+        }
+        OutputJudgement::SizeNotJudged { size, budget } => {
+            return Ok(size_not_judged(size, budget, &auth_context.identity_key))
         }
     };
 
@@ -645,6 +677,41 @@ where
             })
         }
     }
+}
+
+/// The bytes a base64 text decodes to, from its length and padding alone.
+fn base64_decoded_len(encoded: &str) -> usize {
+    let len = encoded.len();
+    let padding = encoded
+        .bytes()
+        .rev()
+        .take(2)
+        .take_while(|&b| b == b'=')
+        .count();
+    let tail = match len % 4 {
+        2 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    (len / 4 * 3 + tail).saturating_sub(padding)
+}
+
+/// The size decline at this door, its one `payment.not_judged` line logged
+/// with the payer's identity key.
+fn size_not_judged(size: Option<u64>, budget: u64, payer: &str) -> PaymentDecision {
+    let reason = bsv_middleware_core::UnverifiableReason::SizeNotJudged { size, budget };
+    if let Some(line) = crate::payment_verify::not_judged_line(&reason, payer) {
+        warn_log(&line);
+    }
+    PaymentDecision::SizeNotJudged { size, budget }
+}
+
+/// The 413 body of a size decline at this door: the adapter's one shape.
+fn size_decline_body(size: Option<u64>, budget: u64) -> serde_json::Value {
+    crate::payment_verify::size_decline_json(
+        &bsv_middleware_core::UnverifiableReason::SizeNotJudged { size, budget },
+    )
+    .expect("a size decline has its body")
 }
 
 /// Renders a [`PaymentDecision`] into the [`PaymentResult`] (and its HTTP
@@ -741,6 +808,12 @@ fn decision_into_result(decision: PaymentDecision) -> Result<PaymentResult> {
                 code,
                 &header_service_unavailable_description(&description),
             )
+        }
+        PaymentDecision::SizeNotJudged { size, budget } => {
+            let response = Response::from_json(&size_decline_body(size, budget))
+                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
+                .with_status(413);
+            Ok(PaymentResult::Failed(add_cors_headers(response)))
         }
         PaymentDecision::Verified { satoshis_paid, tx } => {
             Ok(PaymentResult::Verified(PaymentContext {
@@ -850,6 +923,9 @@ fn decision_into_result_signed(
                 &header_service_unavailable_description(&description),
             )
         }
+        PaymentDecision::SizeNotJudged { size, budget } => Ok(PaymentResult::Failed(
+            sign_json_response(&size_decline_body(size, budget), 413, &[], session)?,
+        )),
         PaymentDecision::Verified { satoshis_paid, tx } => {
             Ok(PaymentResult::Verified(PaymentContext {
                 satoshis_paid,
@@ -1447,6 +1523,23 @@ mod tests {
         }
 
         #[test]
+        fn a_size_decline_is_its_own_judgement() {
+            let j = judge_paying_output(Ok(PaymentVerdict::Unverifiable {
+                reason: UnverifiableReason::SizeNotJudged {
+                    size: Some(11),
+                    budget: 10,
+                },
+            }));
+            assert_eq!(
+                j,
+                OutputJudgement::SizeNotJudged {
+                    size: Some(11),
+                    budget: 10
+                }
+            );
+        }
+
+        #[test]
         fn verified_serves_the_amount_read() {
             let j = judge_paying_output(Ok(PaymentVerdict::Verified { satoshis: 501 }));
             assert_eq!(covered(j), 501);
@@ -1868,6 +1961,137 @@ mod tests {
                 !store.is_consumed(&prefix),
                 "prefix must survive a malformed transaction payload"
             );
+        }
+
+        /// A header payment one byte over the limit is not judged (413),
+        /// counted from the base64's length before it is decoded: nothing
+        /// claimed, the wallet not called. At the limit the bytes are read
+        /// (these are no BEEF: the payer's 400).
+        #[tokio::test]
+        async fn a_payment_over_the_limit_is_413_before_the_prefix_and_the_wallet() {
+            use base64::Engine;
+            let limit = crate::DEFAULT_PAYMENT_BYTES_LIMIT;
+            for (len, over) in [(limit + 1, true), (limit + 2, true), (limit, false)] {
+                let store = TestPrefixes::default();
+                let prefix = issued_prefix().await;
+                let header = serde_json::json!({
+                    "derivationPrefix": prefix,
+                    "derivationSuffix": "c3VmZml4",
+                    "transaction": base64::engine::general_purpose::STANDARD.encode(vec![0xff; len]),
+                })
+                .to_string();
+                let decision = decide_payment(
+                    &auth(),
+                    || PRICE,
+                    Some(header),
+                    TEST_KEY_HEX,
+                    &store,
+                    wallet_unreachable,
+                )
+                .await
+                .unwrap();
+                if over {
+                    assert_eq!(
+                        decision,
+                        PaymentDecision::SizeNotJudged {
+                            size: Some(len as u64),
+                            budget: limit as u64,
+                        }
+                    );
+                } else {
+                    assert!(
+                        matches!(decision, PaymentDecision::InvalidPayment { .. }),
+                        "{decision:?}"
+                    );
+                }
+                assert_eq!(store.consumed_count(), 0, "{len}");
+            }
+        }
+
+        /// The header door counts the payment from the base64's length before
+        /// it decodes any of it: a payment over the limit whose base64 is
+        /// malformed is not judged (413 `ERR_PAYMENT_SIZE`), not the payer's
+        /// malformed payment (400). Within the limit, malformed base64 is
+        /// still the payer's 400.
+        #[tokio::test]
+        async fn an_over_size_header_payment_with_malformed_base64_is_413_not_400() {
+            use base64::Engine;
+            let limit = crate::DEFAULT_PAYMENT_BYTES_LIMIT;
+            let mut text = base64::engine::general_purpose::STANDARD.encode(vec![0xff; limit + 1]);
+            text.replace_range(8..9, "!");
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let header = serde_json::json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": "c3VmZml4",
+                "transaction": text,
+            })
+            .to_string();
+            let decision = decide_payment(
+                &auth(),
+                || PRICE,
+                Some(header),
+                TEST_KEY_HEX,
+                &store,
+                wallet_unreachable,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                decision,
+                PaymentDecision::SizeNotJudged {
+                    size: Some(limit as u64 + 1),
+                    budget: limit as u64,
+                }
+            );
+            assert_eq!(store.consumed_count(), 0);
+
+            let store = TestPrefixes::default();
+            let prefix = issued_prefix().await;
+            let header = serde_json::json!({
+                "derivationPrefix": prefix,
+                "derivationSuffix": "c3VmZml4",
+                "transaction": "AA!A",
+            })
+            .to_string();
+            let err = decide_payment(
+                &auth(),
+                || PRICE,
+                Some(header),
+                TEST_KEY_HEX,
+                &store,
+                wallet_unreachable,
+            )
+            .await
+            .expect_err("malformed base64 within the limit");
+            assert_eq!(err.status_code(), 400);
+            assert_eq!(err.error_code(), "ERR_MALFORMED_PAYMENT");
+            assert_eq!(store.consumed_count(), 0);
+        }
+
+        #[test]
+        fn the_size_is_read_from_the_base64_length() {
+            use base64::Engine;
+            for len in [0, 1, 2, 3, 4, 5, 1000, 614_400, 614_401] {
+                let text = base64::engine::general_purpose::STANDARD.encode(vec![7u8; len]);
+                assert_eq!(base64_decoded_len(&text), len, "{len}");
+            }
+        }
+
+        #[test]
+        fn the_413_body_names_the_code_the_budget_and_the_size() {
+            let body = size_decline_body(Some(614_401), 614_400);
+            assert_eq!(body["code"], "ERR_PAYMENT_SIZE");
+            assert_eq!(body["budget"], 614_400);
+            assert_eq!(body["size"], 614_401);
+            assert_eq!(
+                body["description"],
+                "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block."
+            );
+            assert_eq!(body.as_object().unwrap().len(), 4, "{body}");
+            let body = size_decline_body(None, 614_400);
+            assert!(body.get("size").is_none(), "{body}");
+            assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
         }
 
         #[tokio::test]

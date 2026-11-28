@@ -17,14 +17,18 @@
 //!   [`verify_brc29_payment_verified`] (0.5.0), which hands back the
 //!   subject's txid beside the amount.
 //!
-//! ## A payment of any size (0.5.0)
+//! ## The payment's bytes
 //!
-//! The payment is read ONCE through the streaming reader of bsv-rs 0.5 (0.5.0 at least)
-//! (`transaction::verify_stream`), the scripts run: every unproven
-//! transaction's inputs are executed against the parent outputs the BEEF
-//! carries, and an Atomic subject is held to its rule. A valid payment is
-//! never refused for its size or its counts; a refusal of the bytes names
-//! the offset and the reader's kind. This crate carries no size limit or count bound and no 413 (the posture of 2026-10-09, "a BEEF of any size").
+//! Every verifying door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`]
+//! bytes of a payment (614,400: the BEEF or transaction as bytes,
+//! whatever encoding carried it) unless the host names another figure, and
+//! refuses a longer one before it parses or verifies any of it (below). A
+//! payment within the figure is read ONCE through the streaming reader of
+//! bsv-rs 0.5 (0.5.0 at least) (`transaction::verify_stream`), the scripts
+//! run: every unproven transaction's inputs are executed against the parent
+//! outputs the BEEF carries, and an Atomic subject is held to its rule. A
+//! refusal of the bytes names the offset and the reader's kind. This crate
+//! carries no count bound.
 //!
 //! ## What the words map to (0.5.0)
 //!
@@ -33,6 +37,7 @@
 //! | `Verified { satoshis }` | `Ok(satoshis)` | serve |
 //! | `NoHeaderService` | `Err(NoHeaderService)` | 500 `ERR_SERVER_MISCONFIGURED`: a misconfiguration, fix the deployment |
 //! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
+//! | `Unverifiable { reason }`, `reason.is_size_decline()` (`SizeNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 413 `ERR_PAYMENT_SIZE` with [`PaymentVerifyError::size_decline_body`]: NOT JUDGED, longer than the most this host reads of a payment, no verdict on the payment |
 //! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
 //! | `Underpaid { paid, required }` | `Err(Underpaid { satoshis: paid, required })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
@@ -100,6 +105,51 @@
 //! them. The reference verifier runs under no such ceiling and names no
 //! budget here. A decline under a WORK bound is unchanged:
 //! `SpendRefused`, 400 `ERR_PAYMENT_INVALID`.
+//!
+//! ## A payment longer than this host reads: not judged
+//!
+//! Every verifying door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes
+//! of a payment unless the host names another figure
+//! ([`verify_brc29_payment_budgeted_with_limits`],
+//! [`verify_brc29_payment_source_with_limits`]). A door that takes a slice
+//! compares its length before any reader is built; a door that takes a
+//! source (the multipart transport's [`PaymentTransaction`](crate::middleware::multipart::PaymentTransaction)
+//! among them) counts the bytes as it pulls them, stops once it holds one
+//! byte past the figure, and hands no reader a byte of a payment past it. A
+//! longer payment is NOT JUDGED: the core's
+//! [`UnverifiableReason::SizeNotJudged`] (`size`, where the door knows it,
+//! and `budget`), answered 413 [`ERR_PAYMENT_SIZE`] with the JSON body of
+//! [`PaymentVerifyError::size_decline_body`] (`code`, `description`,
+//! `budget`, and `size` where the door knows it), whose description is one
+//! sentence:
+//!
+//! > Not judged: this payment is {size} bytes, and this host reads at most
+//! > {budget} bytes of a payment: a bound of this host, not a rule of the
+//! > chain, and no verdict on the payment. Pay with other coins. If this
+//! > payment's size is unconfirmed ancestry, it will be smaller after the
+//! > next block.
+//!
+//! (With the size not known: "this payment is more than {budget} bytes, the
+//! most this host reads of a payment".) A Worker's isolate is
+//! memory-limited, and a door bounds what it reads. An ordinary payment is
+//! about a kilobyte (in 727 real payments the median was 1.2 KB and the
+//! largest 434 KB); a host that must read a larger payment names its figure. It is
+//! never a 5xx and never served. Each door logs one
+//! line per such decline (`payment.not_judged code=ERR_PAYMENT_SIZE
+//! resource=Size size=<bytes or none> budget=<bytes> payer=<the sender's
+//! public identity key>`), for a host to count them.
+//!
+//! The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13,
+//! `packages/middleware/payment-express-middleware`) names a figure for a
+//! payment carried in the body, 4 MiB of payment JSON by default
+//! (`src/index.ts:368`), refuses a larger part with 413 and the code
+//! `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to
+//! the HTTP server. The status here matches the reference's (413). The code
+//! differs on purpose: [`ERR_PAYMENT_SIZE`], because the payment is not
+//! judged, so it is not malformed. The default here is lower than the
+//! reference's.
+//!
+//! The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
 //!
 //! ## Header service: required
 //!
@@ -176,6 +226,22 @@ pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::memory_decline_body`]).
 pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
 
+/// The most every verifying function of this adapter reads of a payment
+/// unless the host names another figure: 614,400 bytes (600 KiB) of the
+/// payment itself (the BEEF or transaction as bytes, whatever encoding carried it).
+/// A longer payment is refused before it is parsed or verified,
+/// [`UnverifiableReason::SizeNotJudged`], answered 413 [`ERR_PAYMENT_SIZE`].
+/// A Worker's isolate is memory-limited, and a door bounds what it reads.
+/// The core's constant, re-exported.
+///
+/// The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+pub use bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT;
+
+/// The code of the one answer to a payment longer than the most this host
+/// reads of a payment (HTTP 413): not judged, never a verdict on the payment
+/// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::size_decline_body`]).
+pub const ERR_PAYMENT_SIZE: &str = "ERR_PAYMENT_SIZE";
+
 /// Placeholder header-service base URL: **never a working default.**
 ///
 /// `.invalid` is a reserved top-level domain (RFC 2606) that never resolves.
@@ -208,7 +274,9 @@ pub const DEFAULT_CHAINTRACKS_URL: &str = "https://chaintracks.invalid";
 /// `OutputMissing`, `InvalidBeef`, `SpendRefused`, `NoProof`), every one of
 /// them payer-side. A host's match: `NoHeaderService` and the server's
 /// `KeyDerivation` 500 (the host's own, as is `Source`), `Unverifiable` with
-/// `is_server_side()` 503, `Unverifiable` with `is_memory_decline()` 422
+/// `is_server_side()` 503, `Unverifiable` with `is_size_decline()` 413
+/// [`ERR_PAYMENT_SIZE`] (not judged: longer than this host reads),
+/// `Unverifiable` with `is_memory_decline()` 422
 /// [`ERR_PAYMENT_MEMORY`] (not judged at this host's memory bound), everything
 /// else 400 (the payer's, quote kept).
 #[derive(Debug)]
@@ -245,7 +313,10 @@ pub enum PaymentVerifyError {
     /// derive): 400-class, the quote kept, the client sends another payment.
     /// Not judged ([`UnverifiableReason::MemoryNotJudged`], a script this
     /// host declined memory for, [`is_memory_decline`](Self::is_memory_decline)):
-    /// 422 [`ERR_PAYMENT_MEMORY`], no verdict on the payment.
+    /// 422 [`ERR_PAYMENT_MEMORY`], no verdict on the payment. Not judged
+    /// ([`UnverifiableReason::SizeNotJudged`], a payment longer than this
+    /// host reads, [`is_size_decline`](Self::is_size_decline)): 413
+    /// [`ERR_PAYMENT_SIZE`], no verdict on the payment.
     Unverifiable { reason: UnverifiableReason },
     /// The payment's byte source failed while it was being read: never for
     /// bytes in hand (the 0.5.0 functions take a slice); the arm a host that
@@ -267,6 +338,7 @@ impl PaymentVerifyError {
             Self::Unverifiable { reason } if reason.is_memory_decline() => {
                 (422, ERR_PAYMENT_MEMORY)
             }
+            Self::Unverifiable { reason } if reason.is_size_decline() => (413, ERR_PAYMENT_SIZE),
             Self::Unverifiable { .. }
             | Self::WrongScript { .. }
             | Self::Underpaid { .. }
@@ -337,12 +409,71 @@ impl PaymentVerifyError {
             "input": input,
         }))
     }
+
+    /// `true` for [`Unverifiable`](Self::Unverifiable) with
+    /// [`UnverifiableReason::SizeNotJudged`]: the payment is longer than the
+    /// most this host reads of a payment, and was not judged. Answered 413
+    /// [`ERR_PAYMENT_SIZE`] with [`size_decline_body`](Self::size_decline_body).
+    pub fn is_size_decline(&self) -> bool {
+        matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_size_decline())
+    }
+
+    /// The JSON body of the 413 [`ERR_PAYMENT_SIZE`] answer, for a size
+    /// decline alone (`None` for every other error): `code`, `description`,
+    /// `budget` (the most the door reads of a payment, bytes) and `size`
+    /// (the payment's bytes where the door knows them, else absent).
+    ///
+    /// The description is the reason's text, one sentence: "Not judged: this
+    /// payment is {size} bytes, and this host reads at most {budget} bytes of
+    /// a payment: a bound of this host, not a rule of the chain, and no
+    /// verdict on the payment. Pay with other coins. If this payment's size
+    /// is unconfirmed ancestry, it will be smaller after the next block."
+    /// (With the size not known: "this payment is more than {budget} bytes,
+    /// the most this host reads of a payment".)
+    ///
+    /// A host that maps [`PaymentVerifyError`] to a response itself answers
+    /// this body only once it has an arm for it before its catch-all:
+    ///
+    /// ```rust,ignore
+    /// e if e.is_size_decline() => (413, e.size_decline_body().unwrap()),
+    /// ```
+    pub fn size_decline_body(&self) -> Option<serde_json::Value> {
+        let PaymentVerifyError::Unverifiable { reason } = self else {
+            return None;
+        };
+        size_decline_json(reason)
+    }
 }
 
-/// The one line a memory decline leaves at the door, for a host to count:
-/// the code, the resource, the transaction and input whose script passed the
-/// bound, and the payer's public identity key. `None` for every other reason.
-fn not_judged_line(reason: &UnverifiableReason, payer: &str) -> Option<String> {
+/// The 413 body of a size decline (`None` for every other reason), one
+/// shape at every door, the middleware's header door included.
+pub(crate) fn size_decline_json(reason: &UnverifiableReason) -> Option<serde_json::Value> {
+    let UnverifiableReason::SizeNotJudged { size, budget } = reason else {
+        return None;
+    };
+    let mut body = serde_json::json!({
+        "code": ERR_PAYMENT_SIZE,
+        "description": reason.to_string(),
+        "budget": budget,
+    });
+    if let Some(size) = size {
+        body["size"] = serde_json::json!(size);
+    }
+    Some(body)
+}
+
+/// The one line a "not judged" decline leaves at the door, for a host to
+/// count: for a memory decline the code, the resource, the transaction and
+/// input whose script passed the bound; for a size decline the code, the
+/// resource `Size`, the payment's bytes (or `none`) and the budget; and the
+/// payer's public identity key. `None` for every other reason.
+pub(crate) fn not_judged_line(reason: &UnverifiableReason, payer: &str) -> Option<String> {
+    if let UnverifiableReason::SizeNotJudged { size, budget } = reason {
+        let size = size.map_or_else(|| "none".to_string(), |s| s.to_string());
+        return Some(format!(
+            "payment.not_judged code={ERR_PAYMENT_SIZE} resource=Size size={size} budget={budget} payer={payer}"
+        ));
+    }
     let UnverifiableReason::MemoryNotJudged {
         txid,
         input,
@@ -358,8 +489,8 @@ fn not_judged_line(reason: &UnverifiableReason, payer: &str) -> Option<String> {
     ))
 }
 
-/// Logs [`not_judged_line`] for a memory decline: one line per decline, at
-/// the door that holds the payer's identity key.
+/// Logs [`not_judged_line`] for a memory or size decline: one line per
+/// decline, at the door that holds the payer's identity key.
 fn note_not_judged(verdict: &PaymentVerdict, payer: &str) {
     if let PaymentVerdict::Unverifiable { reason } = verdict {
         if let Some(line) = not_judged_line(reason, payer) {
@@ -818,7 +949,9 @@ pub fn expected_brc29_locking_script(
 /// [`accept_verdict`]): the output check alone, offline, no reader, no proof,
 /// no header service. Bytes that are no BEEF, a BEEF without the named
 /// output and a sender key that does not derive are payer-side
-/// `Unverifiable` errors.
+/// `Unverifiable` errors; a payment longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`]
+/// is [`UnverifiableReason::SizeNotJudged`] (413 [`ERR_PAYMENT_SIZE`]) before
+/// it is parsed.
 ///
 /// Call this AFTER nonce/quote verification and BEFORE `internalizeAction`.
 /// Returns the actual satoshis carried by the output on success.
@@ -831,7 +964,7 @@ pub fn verify_brc29_payment_output(
     output_index: usize,
     required_satoshis: u64,
 ) -> std::result::Result<u64, PaymentVerifyError> {
-    accept_verdict(bsv_middleware_core::verify_payment_output(
+    let verdict = bsv_middleware_core::verify_payment_output(
         server_key,
         sender_identity_key,
         derivation_prefix,
@@ -839,7 +972,9 @@ pub fn verify_brc29_payment_output(
         tx_bytes,
         output_index,
         required_satoshis,
-    )?)
+    )?;
+    note_not_judged(&verdict, sender_identity_key);
+    accept_verdict(verdict)
 }
 
 /// The core's verdict on a payment through `service`
@@ -1033,6 +1168,8 @@ pub async fn verify_brc29_payment_verified(
 /// Read the host var once with [`crate::env::payment_work_limit`] and pass it here.
 /// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack;
 /// a host names another with [`verify_brc29_payment_budgeted_with_memory_limit`].
+/// A payment longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`] is refused before
+/// any reader is built ([`verify_brc29_payment_budgeted_with_limits`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_budgeted(
     server_key: &str,
@@ -1045,22 +1182,26 @@ pub async fn verify_brc29_payment_budgeted(
     header_url: Option<&str>,
     work_limit: Option<u64>,
 ) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
-    verify_brc29_payment_source(
+    verify_brc29_payment_budgeted_with_limits(
         server_key,
         sender_identity_key,
         derivation_prefix,
         derivation_suffix,
-        &mut bsv_middleware_core::SliceSource::new(tx_bytes),
+        tx_bytes,
         output_index,
         required_satoshis,
         header_url,
         work_limit,
+        None,
+        None,
     )
     .await
 }
 
 /// Full source verification, including multipart base64 decoded in bounded chunks.
-/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack.
+/// Every script is held to [`DEFAULT_STACK_MEMORY_LIMIT`] bytes per stack,
+/// and the source is read no further than [`DEFAULT_PAYMENT_BYTES_LIMIT`]
+/// plus one byte ([`verify_brc29_payment_source_with_limits`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource>(
     server_key: &str,
@@ -1110,7 +1251,59 @@ pub async fn verify_brc29_payment_budgeted_with_memory_limit(
     work_limit: Option<u64>,
     memory_limit: Option<usize>,
 ) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
-    verify_brc29_payment_source_with_memory_limit(
+    verify_brc29_payment_budgeted_with_limits(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        tx_bytes,
+        output_index,
+        required_satoshis,
+        header_url,
+        work_limit,
+        memory_limit,
+        None,
+    )
+    .await
+}
+
+/// [`verify_brc29_payment_budgeted_with_memory_limit`] with the most this
+/// door reads of a payment named by the host as well, for a host that
+/// needs another figure: `Some(n)` reads at most `n` bytes of the payment;
+/// `None` means [`DEFAULT_PAYMENT_BYTES_LIMIT`]. The slice's length is
+/// known: a longer payment is [`PaymentVerifyError::Unverifiable`] with
+/// [`UnverifiableReason::SizeNotJudged`] (its `size` the slice's length)
+/// before any reader is built, answered 413 [`ERR_PAYMENT_SIZE`]
+/// ([`PaymentVerifyError::size_decline_body`]), one `payment.not_judged`
+/// line logged. A misconfigured `header_url` is still `NoHeaderService`
+/// first. `memory_limit` is the per-stack budget, as in
+/// [`verify_brc29_payment_budgeted_with_memory_limit`].
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_brc29_payment_budgeted_with_limits(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    tx_bytes: &[u8],
+    output_index: usize,
+    required_satoshis: u64,
+    header_url: Option<&str>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+    payment_bytes_limit: Option<usize>,
+) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
+    let budget = payment_bytes_limit.unwrap_or(DEFAULT_PAYMENT_BYTES_LIMIT);
+    if tx_bytes.len() > budget && UrlHeaderService::resolve(header_url).is_ok() {
+        let word = PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::SizeNotJudged {
+                size: Some(tx_bytes.len() as u64),
+                budget: budget as u64,
+            },
+        };
+        note_not_judged(&word, sender_identity_key);
+        return Err(accept_verdict(word).expect_err("a size decline is a refusal"));
+    }
+    verify_brc29_payment_source_with_limits(
         server_key,
         sender_identity_key,
         derivation_prefix,
@@ -1121,6 +1314,7 @@ pub async fn verify_brc29_payment_budgeted_with_memory_limit(
         header_url,
         work_limit,
         memory_limit,
+        Some(budget),
     )
     .await
 }
@@ -1143,8 +1337,50 @@ pub async fn verify_brc29_payment_source_with_memory_limit<
     work_limit: Option<u64>,
     memory_limit: Option<usize>,
 ) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
+    verify_brc29_payment_source_with_limits(
+        server_key,
+        sender_identity_key,
+        derivation_prefix,
+        derivation_suffix,
+        source,
+        output_index,
+        required_satoshis,
+        header_url,
+        work_limit,
+        memory_limit,
+        None,
+    )
+    .await
+}
+
+/// [`verify_brc29_payment_source_with_memory_limit`] with the most this door
+/// reads of a payment named by the host as well: `Some(n)` reads at most `n`
+/// bytes of the payment; `None` means [`DEFAULT_PAYMENT_BYTES_LIMIT`]. The
+/// source is read no further than the figure plus one byte, counted as the
+/// bytes are pulled; a longer payment is
+/// [`PaymentVerifyError::Unverifiable`] with
+/// [`UnverifiableReason::SizeNotJudged`] (`size` absent: the door read no
+/// further) before any transaction is parsed, answered 413
+/// [`ERR_PAYMENT_SIZE`] ([`PaymentVerifyError::size_decline_body`]), one
+/// `payment.not_judged` line logged. For the multipart transport the source
+/// is the payment part alone ([`PaymentPart::transaction`](crate::middleware::multipart::PaymentPart::transaction)):
+/// the request's other parts keep whatever the host allows.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_brc29_payment_source_with_limits<S: bsv_middleware_core::AsyncByteSource>(
+    server_key: &str,
+    sender_identity_key: &str,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    source: &mut S,
+    output_index: usize,
+    required_satoshis: u64,
+    header_url: Option<&str>,
+    work_limit: Option<u64>,
+    memory_limit: Option<usize>,
+    payment_bytes_limit: Option<usize>,
+) -> std::result::Result<VerifiedPayment, PaymentVerifyError> {
     let service = UrlHeaderService::resolve(header_url).ok();
-    match bsv_middleware_core::verify_brc29_payment_stream_with_memory_limit(
+    match bsv_middleware_core::verify_brc29_payment_stream_with_limits(
         server_key,
         sender_identity_key,
         derivation_prefix,
@@ -1155,6 +1391,7 @@ pub async fn verify_brc29_payment_source_with_memory_limit<
         service.as_ref(),
         work_limit,
         memory_limit,
+        payment_bytes_limit,
     )
     .await?
     {
@@ -1184,7 +1421,9 @@ pub async fn verify_brc29_payment_source_with_memory_limit<
 /// and this function (not [`accept_verdict`], which refuses that word) serves
 /// it with a warning logged. Every other word is [`accept_verdict`]'s
 /// same-named `Err`: invalid bytes, a wrong or short output and a missing
-/// proof are refused here as well.
+/// proof are refused here as well, and a payment longer than
+/// [`DEFAULT_PAYMENT_BYTES_LIMIT`] is [`UnverifiableReason::SizeNotJudged`]
+/// (413 [`ERR_PAYMENT_SIZE`]) before any reader is built.
 pub fn verify_brc29_payment_structural_only(
     server_key: &str,
     sender_identity_key: &str,
@@ -1203,6 +1442,10 @@ pub fn verify_brc29_payment_structural_only(
         output_index,
         required_satoshis,
     )? {
+        verdict if verdict.is_size_decline() => {
+            note_not_judged(&verdict, sender_identity_key);
+            accept_verdict(verdict)
+        }
         // The skip the caller asked for by name: served, and said so.
         PaymentVerdict::Unverifiable {
             reason: UnverifiableReason::RootsUnchecked { satoshis, roots },
@@ -2064,6 +2307,71 @@ mod tests {
             not_judged_line(&UnverifiableReason::NoProof { txid: "ab".into() }, "02abc"),
             None
         );
+    }
+
+    fn size_decline(size: Option<u64>) -> PaymentVerifyError {
+        accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::SizeNotJudged {
+                size,
+                budget: DEFAULT_PAYMENT_BYTES_LIMIT as u64,
+            },
+        })
+        .unwrap_err()
+    }
+
+    /// A payment longer than this host reads: 413 `ERR_PAYMENT_SIZE`, the
+    /// body's fields, the pinned sentence; never 5xx, never served; its log
+    /// line; and a host's own match answers it with one arm before its
+    /// catch-all, beside the memory arm.
+    #[test]
+    fn test_a_size_decline_is_413_not_judged_with_its_body() {
+        let error = size_decline(Some(614_401));
+        assert!(error.is_size_decline() && !error.is_memory_decline() && !error.is_server_side());
+        assert_eq!(error.response_class(), (413, "ERR_PAYMENT_SIZE"));
+        assert_eq!(error.memory_decline_body(), None);
+        assert_eq!(
+            error.size_decline_body().unwrap(),
+            serde_json::json!({
+                "code": "ERR_PAYMENT_SIZE",
+                "description": "Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "budget": 614_400,
+                "size": 614_401,
+            })
+        );
+        assert_eq!(
+            size_decline(None).size_decline_body().unwrap(),
+            serde_json::json!({
+                "code": "ERR_PAYMENT_SIZE",
+                "description": "Not judged: this payment is more than 614400 bytes, the most this host reads of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.",
+                "budget": 614_400,
+            })
+        );
+        let PaymentVerifyError::Unverifiable { reason } = &error else {
+            unreachable!()
+        };
+        assert_eq!(
+            not_judged_line(reason, "02abc").unwrap(),
+            "payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size=614401 budget=614400 payer=02abc"
+        );
+        let PaymentVerifyError::Unverifiable { reason } = size_decline(None) else {
+            unreachable!()
+        };
+        assert_eq!(
+            not_judged_line(&reason, "02abc").unwrap(),
+            "payment.not_judged code=ERR_PAYMENT_SIZE resource=Size size=none budget=614400 payer=02abc"
+        );
+        // The host's own match: the size arm beside the memory arm, before
+        // the catch-all.
+        let host = |e: &PaymentVerifyError| match e {
+            e if e.is_server_side() => (503, serde_json::Value::Null),
+            e if e.is_memory_decline() => (422, e.memory_decline_body().unwrap()),
+            e if e.is_size_decline() => (413, e.size_decline_body().unwrap()),
+            _ => (400, serde_json::Value::Null),
+        };
+        assert_eq!(host(&error), (413, error.size_decline_body().unwrap()));
+        assert_eq!(host(&memory_decline("Stack", Some(1))).0, 422);
+        assert!(!memory_decline("Stack", Some(1)).is_size_decline());
+        assert_eq!(memory_decline("Stack", Some(1)).size_decline_body(), None);
     }
 
     /// The one visible match, as a table: every core word lands on its 0.3

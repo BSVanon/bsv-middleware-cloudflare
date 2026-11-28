@@ -395,13 +395,52 @@ async fn honest_p2pkh_verifies_at_490_and_declines_at_489() {
     assert!(refused.to_string().contains("work resource bound"));
 }
 
+/// [`run`] at a door that names the most it reads of a payment.
+async fn run_reading(
+    p: &Payment,
+    limit: Option<u64>,
+    payment_bytes_limit: Option<usize>,
+) -> Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault> {
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+        &p.server_key,
+        &p.sender,
+        &p.prefix,
+        &p.suffix,
+        &mut bsv_middleware_core::SliceSource::new(&p.beef),
+        p.output_index,
+        p.required,
+        Some(&service),
+        limit,
+        None,
+        payment_bytes_limit,
+    )
+    .await
+}
+
+/// The hostile body is longer than the default figure (its subject alone
+/// is a megabyte): the default does not read it, and a door that names a
+/// figure above it reads it to the work decline.
 #[tokio::test]
 async fn hostile_body_declines_at_one_million() {
     let (p, _) = hostile(10_000);
+    assert!(p.beef.len() > bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT);
+    assert!(run(&p, Some(1_000_000))
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_size_decline());
+    let figure = Some(2 * 1024 * 1024);
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
         let start = std::time::Instant::now();
-        let word = run(&p, Some(1_000_000)).await.unwrap().unwrap_err();
+        let word = run_reading(&p, Some(1_000_000), figure)
+            .await
+            .unwrap()
+            .unwrap_err();
         best = best.min(start.elapsed());
         assert!(!word.is_server_side_unverifiable());
         let reason = word.to_string();
@@ -422,7 +461,8 @@ async fn hostile_body_declines_at_one_million() {
 #[ignore = "release control: 10,000 original-digest checks take minutes"]
 async fn hostile_body_default_has_no_budget_and_verifies() {
     let (p, _) = hostile(10_000);
-    assert!(verifies(&p, None).await);
+    let figure = Some(2 * 1024 * 1024);
+    assert!(matches!(run_reading(&p, None, figure).await, Ok(Ok(_))));
 }
 
 struct TipService<'a> {
@@ -878,7 +918,13 @@ fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
 /// The typed reason of a memory decline: the transaction whose script was
 /// running and its input, from the payer's bytes; the resource; the budget
 /// in force; and the way out in its text.
-fn assert_not_judged(word: &PaymentVerdict, txid: &str, resource: &str, budget: u64, attempted: u64) {
+fn assert_not_judged(
+    word: &PaymentVerdict,
+    txid: &str,
+    resource: &str,
+    budget: u64,
+    attempted: u64,
+) {
     let PaymentVerdict::Unverifiable {
         reason:
             bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
@@ -1173,10 +1219,16 @@ async fn each_memory_resource_is_not_judged_and_names_its_transaction_at_every_d
             assert_not_judged(word, &txid, &resource, 1_000_000, attempted);
         }
         // The budget in force is the one the host names.
-        let word = run_with_memory(&p, Some(999_999)).await.unwrap().unwrap_err();
+        let word = run_with_memory(&p, Some(999_999))
+            .await
+            .unwrap()
+            .unwrap_err();
         assert_not_judged(&word, &txid, &resource, 999_999, attempted);
         // A budget that admits it runs the same spend to its proof.
-        assert!(run_with_memory(&p, Some(1_000_002)).await.unwrap().is_ok(), "{resource}");
+        assert!(
+            run_with_memory(&p, Some(1_000_002)).await.unwrap().is_ok(),
+            "{resource}"
+        );
     }
 }
 
@@ -1200,5 +1252,551 @@ async fn a_script_that_judges_false_stays_spend_refused() {
             ),
             "{word:?}"
         );
+    }
+}
+
+// ─── The payment's bytes: at most DEFAULT_PAYMENT_BYTES_LIMIT ───────────
+
+const LIMIT: usize = bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT;
+
+/// A payment of exactly `len` bytes: a proven parent whose output 0 is
+/// `lock` and whose output 1 carries filler (a proven transaction's scripts
+/// are never run), spent by the subject paying output 0 to the derived
+/// script for the quote.
+fn padded_with(lock: Vec<u8>, len: usize) -> Payment {
+    const REQUIRED: u64 = 1000;
+    let (server_key, sender, prefix, suffix, derived) = derivation();
+    let build = |filler: usize| {
+        let parent = serialize(
+            2,
+            &[TxInput {
+                txid: [0xaa; 32],
+                output_index: 0,
+                script: vec![],
+                sequence: u32::MAX,
+            }],
+            &[vec![]],
+            &[
+                TxOutput {
+                    satoshis: REQUIRED + 100,
+                    script: lock.clone(),
+                },
+                TxOutput {
+                    satoshis: 0,
+                    script: vec![0x6a; filler],
+                },
+            ],
+            0,
+        );
+        let root = sha256d(&parent);
+        let raw = serialize(
+            2,
+            &[TxInput {
+                txid: root,
+                output_index: 0,
+                script: vec![],
+                sequence: u32::MAX,
+            }],
+            &[vec![]],
+            &[TxOutput {
+                satoshis: REQUIRED,
+                script: derived.clone(),
+            }],
+            0,
+        );
+        (beef(&parent, &[raw], 800_000, &root), root)
+    };
+    let (first, _) = build(len / 2);
+    let filler = len / 2 + len - first.len();
+    let (bytes, root) = build(filler);
+    assert_eq!(
+        bytes.len(),
+        len,
+        "the filler's length prefix kept its width"
+    );
+    let mut shown = root;
+    shown.reverse();
+    Payment {
+        server_key,
+        sender,
+        prefix,
+        suffix,
+        beef: bytes,
+        output_index: 0,
+        required: REQUIRED,
+        roots: HashMap::from([(800_000, to_hex(&shown))]),
+    }
+}
+
+fn padded(len: usize) -> Payment {
+    padded_with(vec![0x51], len)
+}
+
+/// A source over `bytes` handing out `first` bytes, then chunks of `then`,
+/// that fails the test if it is pulled once it has handed out more than
+/// `LIMIT` bytes: a door reads it no further than the limit plus one byte.
+struct Strict<'a> {
+    bytes: &'a [u8],
+    first: usize,
+    then: usize,
+    given: usize,
+}
+impl<'a> Strict<'a> {
+    fn new(bytes: &'a [u8], first: usize, then: usize) -> Self {
+        Self {
+            bytes,
+            first,
+            then,
+            given: 0,
+        }
+    }
+}
+impl bsv_middleware_core::AsyncByteSource for Strict<'_> {
+    async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        assert!(
+            self.given <= LIMIT,
+            "pulled again after {} bytes: past the limit plus one",
+            self.given
+        );
+        if self.given == self.bytes.len() {
+            return Ok(None);
+        }
+        let want = if self.given == 0 {
+            self.first
+        } else {
+            self.then
+        };
+        let n = want.min(self.bytes.len() - self.given);
+        let chunk = self.bytes[self.given..self.given + n].to_vec();
+        self.given += n;
+        Ok(Some(chunk))
+    }
+}
+
+/// Every verifying door of the core, the source doors over `source`
+/// (made fresh for each), each answer in the words.
+async fn core_doors<S: bsv_middleware_core::AsyncByteSource>(
+    p: &Payment,
+    source: impl Fn() -> S,
+) -> Vec<(&'static str, PaymentVerdict)> {
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    let word = |answer: Result<Result<VerifiedPayment, PaymentVerdict>, PaymentFault>| match answer
+        .unwrap()
+    {
+        Ok(v) => PaymentVerdict::Verified {
+            satoshis: v.satoshis,
+        },
+        Err(word) => word,
+    };
+    let (k, s, pre, suf, b, i, r) = (
+        p.server_key.as_str(),
+        p.sender.as_str(),
+        p.prefix.as_str(),
+        p.suffix.as_str(),
+        p.beef.as_slice(),
+        p.output_index,
+        p.required,
+    );
+    vec![
+        (
+            "verify_brc29_payment",
+            bsv_middleware_core::verify_brc29_payment(
+                k,
+                s,
+                pre,
+                suf,
+                b,
+                i,
+                r,
+                Some(&service),
+                None,
+            )
+            .await
+            .unwrap(),
+        ),
+        (
+            "verify_brc29_payment_verified",
+            word(
+                verify_brc29_payment_verified(k, s, pre, suf, b, i, r, Some(&service), None).await,
+            ),
+        ),
+        (
+            "verify_brc29_payment_verified(work)",
+            word(
+                verify_brc29_payment_verified(
+                    k,
+                    s,
+                    pre,
+                    suf,
+                    b,
+                    i,
+                    r,
+                    Some(&service),
+                    Some(u64::MAX),
+                )
+                .await,
+            ),
+        ),
+        (
+            "verify_brc29_payment_stream",
+            word(
+                bsv_middleware_core::verify_brc29_payment_stream(
+                    k,
+                    s,
+                    pre,
+                    suf,
+                    &mut source(),
+                    i,
+                    r,
+                    Some(&service),
+                    None,
+                )
+                .await,
+            ),
+        ),
+        (
+            "verify_brc29_payment_stream_with_memory_limit(None)",
+            word(
+                bsv_middleware_core::verify_brc29_payment_stream_with_memory_limit(
+                    k,
+                    s,
+                    pre,
+                    suf,
+                    &mut source(),
+                    i,
+                    r,
+                    Some(&service),
+                    None,
+                    None,
+                )
+                .await,
+            ),
+        ),
+        (
+            "verify_brc29_payment_stream_with_limits(None)",
+            word(
+                bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+                    k,
+                    s,
+                    pre,
+                    suf,
+                    &mut source(),
+                    i,
+                    r,
+                    Some(&service),
+                    None,
+                    None,
+                    None,
+                )
+                .await,
+            ),
+        ),
+        (
+            "verify_brc29_payment_structural_only",
+            bsv_middleware_core::verify_brc29_payment_structural_only(k, s, pre, suf, b, i, r)
+                .unwrap(),
+        ),
+        (
+            "verify_payment_output",
+            bsv_middleware_core::verify_payment_output(k, s, pre, suf, b, i, r).unwrap(),
+        ),
+    ]
+}
+
+/// The doors that take a slice: the payment's length is known there.
+fn takes_a_slice(door: &str) -> bool {
+    !door.starts_with("verify_brc29_payment_stream")
+}
+
+/// The decline's one sentence, word for word.
+fn size_description(size: Option<u64>, budget: u64) -> String {
+    let head = match size {
+        Some(size) => format!(
+            "Not judged: this payment is {size} bytes, and this host reads at most {budget} bytes of a payment"
+        ),
+        None => format!(
+            "Not judged: this payment is more than {budget} bytes, the most this host reads of a payment"
+        ),
+    };
+    format!("{head}: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.")
+}
+
+fn assert_size_decline(door: &str, word: &PaymentVerdict, size: Option<u64>) {
+    assert_eq!(
+        word,
+        &PaymentVerdict::Unverifiable {
+            reason: bsv_middleware_core::UnverifiableReason::SizeNotJudged {
+                size,
+                budget: LIMIT as u64,
+            }
+        },
+        "{door}"
+    );
+    assert!(word.is_size_decline() && word.is_refused(), "{door}");
+    assert!(
+        !word.is_memory_decline() && !word.is_server_side_unverifiable(),
+        "{door}"
+    );
+    let PaymentVerdict::Unverifiable { reason } = word else {
+        unreachable!()
+    };
+    assert!(
+        reason.is_size_decline() && !reason.is_server_side(),
+        "{door}"
+    );
+    assert_eq!(
+        reason.to_string(),
+        size_description(size, LIMIT as u64),
+        "{door}"
+    );
+}
+
+#[test]
+fn the_default_payment_bytes_limit_is_600_kib() {
+    assert_eq!(LIMIT, 614_400);
+}
+
+#[tokio::test]
+async fn a_payment_of_exactly_the_limit_verifies_at_every_door() {
+    let p = padded(LIMIT);
+    let doors = core_doors(&p, || bsv_middleware_core::SliceSource::new(&p.beef)).await;
+    assert_eq!(doors.len(), 8);
+    for (door, word) in doors {
+        let expected = match door {
+            "verify_brc29_payment_structural_only" => PaymentVerdict::Unverifiable {
+                reason: bsv_middleware_core::UnverifiableReason::RootsUnchecked {
+                    satoshis: 1000,
+                    roots: 1,
+                },
+            },
+            _ => PaymentVerdict::Verified { satoshis: 1000 },
+        };
+        assert_eq!(word, expected, "{door}");
+    }
+}
+
+#[tokio::test]
+async fn one_byte_over_the_limit_is_not_judged_at_every_door() {
+    let p = padded(LIMIT + 1);
+    let doors = core_doors(&p, || bsv_middleware_core::SliceSource::new(&p.beef)).await;
+    for (door, word) in doors {
+        let size = takes_a_slice(door).then_some(LIMIT as u64 + 1);
+        assert_size_decline(door, &word, size);
+    }
+}
+
+/// Bytes a reader would refuse at offset 0 (`BadVersion`), and a spend a
+/// reader would decline memory for, each one byte over the limit: every
+/// door answers the size decline, so no reader read them and no script ran.
+#[tokio::test]
+async fn over_the_limit_no_reader_is_built_and_no_script_runs() {
+    let mut garbage = padded(LIMIT + 1);
+    garbage.beef = vec![0xff; LIMIT + 1];
+    let mut lock = Script::new();
+    lock.write_opcode(0x00)
+        .write_number(i64::from(OVER_THE_DEFAULT))
+        .write_opcode(0x80)
+        .write_opcode(0x76)
+        .write_opcode(0x6d)
+        .write_opcode(0x51);
+    let declining = padded_with(lock.to_binary(), LIMIT + 1);
+    for p in [&garbage, &declining] {
+        for (door, word) in core_doors(p, || bsv_middleware_core::SliceSource::new(&p.beef)).await {
+            let size = takes_a_slice(door).then_some(LIMIT as u64 + 1);
+            assert_size_decline(door, &word, size);
+        }
+    }
+    // Within the limit, the same bytes reach the reader and the script.
+    garbage.beef.truncate(LIMIT);
+    let word = run(&garbage, None).await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            &word,
+            PaymentVerdict::Unverifiable {
+                reason: bsv_middleware_core::UnverifiableReason::InvalidBeef { offset: 0, .. }
+            }
+        ),
+        "{word:?}"
+    );
+}
+
+/// A source door pulls no further than the limit plus one byte: the strict
+/// source fails the test if it is pulled once it has handed out more.
+#[tokio::test]
+async fn a_source_door_reads_no_further_than_the_limit_plus_one() {
+    let bytes = vec![0xff; 3 * LIMIT];
+    // The limit's bytes, then one byte at a time: exactly the limit plus one.
+    let doors = core_doors(&padded(LIMIT), || Strict::new(&bytes, LIMIT, 1)).await;
+    for (door, word) in doors.iter().filter(|(d, _)| !takes_a_slice(d)) {
+        assert_size_decline(door, word, None);
+    }
+    // Chunks of 64 KiB, and of an odd size: refused at the chunk that passes
+    // the limit, never pulled again.
+    for chunk in [64 * 1024, 1_000_003] {
+        let doors = core_doors(&padded(LIMIT), || Strict::new(&bytes, chunk, chunk)).await;
+        for (door, word) in doors.iter().filter(|(d, _)| !takes_a_slice(d)) {
+            assert_size_decline(door, word, None);
+        }
+    }
+    // The payment of exactly the limit through the strict source: verified,
+    // the source pulled to its end and no further.
+    let p = padded(LIMIT);
+    let doors = core_doors(&p, || Strict::new(&p.beef, 64 * 1024, 64 * 1024)).await;
+    for (door, word) in doors.iter().filter(|(d, _)| !takes_a_slice(d)) {
+        assert_eq!(word, &PaymentVerdict::Verified { satoshis: 1000 }, "{door}");
+    }
+}
+
+#[tokio::test]
+async fn a_figure_the_host_names_larger_admits_the_same_payment() {
+    let p = padded(LIMIT + 1);
+    let service = LookupFn(|height| {
+        let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+        async move { Ok(answer) }
+    });
+    let at = |figure: Option<usize>| {
+        let service = &service;
+        let p = &p;
+        async move {
+            bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+                &p.server_key,
+                &p.sender,
+                &p.prefix,
+                &p.suffix,
+                &mut bsv_middleware_core::SliceSource::new(&p.beef),
+                p.output_index,
+                p.required,
+                Some(service),
+                None,
+                None,
+                figure,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    for figure in [LIMIT + 1, 2 * LIMIT] {
+        assert_eq!(at(Some(figure)).await.unwrap().satoshis, 1000, "{figure}");
+    }
+    let word = at(Some(LIMIT)).await.unwrap_err();
+    assert_size_decline("named at the default", &word, None);
+    let word = at(Some(LIMIT - 1)).await.unwrap_err();
+    assert_eq!(
+        word,
+        PaymentVerdict::Unverifiable {
+            reason: bsv_middleware_core::UnverifiableReason::SizeNotJudged {
+                size: None,
+                budget: LIMIT as u64 - 1,
+            }
+        }
+    );
+}
+
+/// Every other answer is as it was at the limit: a memory decline, a false
+/// script, a header the service cannot answer, no header service.
+#[tokio::test]
+async fn every_other_answer_is_unchanged_within_the_limit() {
+    let mut lock = Script::new();
+    lock.write_opcode(0x00)
+        .write_number(i64::from(OVER_THE_DEFAULT))
+        .write_opcode(0x80)
+        .write_opcode(0x76)
+        .write_opcode(0x6d)
+        .write_opcode(0x51);
+    let declining = padded_with(lock.to_binary(), LIMIT);
+    assert!(run(&declining, None)
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_memory_decline());
+    let false_script = padded_with(vec![0x00], LIMIT);
+    let word = run(&false_script, None).await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            &word,
+            PaymentVerdict::Unverifiable {
+                reason: bsv_middleware_core::UnverifiableReason::SpendRefused { .. }
+            }
+        ),
+        "{word:?}"
+    );
+    let p = padded(LIMIT);
+    let outage = LookupFn(|_: u32| async {
+        Err::<Option<MerkleRoot>, _>(bsv_middleware_core::ServiceError::new("down"))
+    });
+    let word = verify_brc29_payment_verified(
+        &p.server_key,
+        &p.sender,
+        &p.prefix,
+        &p.suffix,
+        &p.beef,
+        p.output_index,
+        p.required,
+        Some(&outage),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        word.is_server_side_unverifiable() && !word.is_size_decline(),
+        "{word:?}"
+    );
+    // No header service is still answered before the bytes, over the limit too.
+    let over = padded(LIMIT + 1);
+    let word = verify_brc29_payment_verified(
+        &over.server_key,
+        &over.sender,
+        &over.prefix,
+        &over.suffix,
+        &over.beef,
+        over.output_index,
+        over.required,
+        None::<&bsv_middleware_core::NoService>,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(word, PaymentVerdict::NoHeaderService);
+}
+
+#[tokio::test]
+async fn vectors_keep_their_words_under_the_payment_bytes_limit() {
+    let doc: Value = serde_json::from_str(VECTORS).unwrap();
+    for case in doc["cases"].as_array().unwrap() {
+        if s(case, "stage") == "config" {
+            continue;
+        }
+        let p = vector_payment(case);
+        let service = LookupFn(|height| {
+            let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+            async move { Ok(answer) }
+        });
+        for figure in [None, Some(LIMIT), Some(4 * LIMIT)] {
+            let word = match bsv_middleware_core::verify_brc29_payment_stream_with_limits(
+                &p.server_key,
+                &p.sender,
+                &p.prefix,
+                &p.suffix,
+                &mut bsv_middleware_core::SliceSource::new(&p.beef),
+                p.output_index,
+                p.required,
+                Some(&service),
+                None,
+                None,
+                figure,
+            )
+            .await
+            .unwrap()
+            {
+                Ok(_) => "Verified",
+                Err(ref word) => word.word(),
+            };
+            assert_eq!(word, s(&case["expected"], "word"), "{}", s(case, "name"));
+        }
     }
 }

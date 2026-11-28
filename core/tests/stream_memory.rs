@@ -1,19 +1,11 @@
-//! Release size witness: the verifier retains elements and an index, not the BEEF.
-//!
-//! Native release baseline on bsv-rs 0.5.0, in bytes:
-//! | Hops | Body | Adapter/core payment path | SDK reader alone |
-//! | --- | ---: | ---: | ---: |
-//! | 16 | 16,001,286 | 7,080,245 | 6,984,599 |
-//! | 64 | 64,004,742 | 7,109,677 | 7,012,711 |
-//! | 128 | 128,009,350 | 7,114,117 | 7,012,711 |
-//!
-//! Peaks exclude the already-owned body and fixture construction. Each hop uses
-//! the same 1,000,005-byte unlocking script; SliceSource feeds 64 KiB chunks.
-//! Both paths must peak below 8 MB at every point, and their largest-body peaks
-//! must be within 10 percent of their smallest-body peaks. This witnesses body
-//! size independence, with the largest transaction as the floor, replacing the
-//! design's guessed 4 MB bound under the captain's ruling. The previous lane's
-//! 64-hop SDK peak was 7,013,135 bytes; we sample before the validity assertion.
+//! Release size witness (ignored by default): the SDK's streaming reader alone
+//! over BEEF bodies of 16, 64 and 128 MB, each hop the same 1,000,005-byte
+//! unlocking script, peaks below 8,000,000 allocated bytes and within 10
+//! percent across the bodies; the door, which reads at most
+//! `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment, answers each body
+//! `SizeNotJudged` at the default, below 8,000,000 allocated bytes. Peaks
+//! exclude the already-owned body and fixture construction; SliceSource feeds
+//! 64 KiB chunks.
 use bsv_middleware_core::{verify_brc29_payment_stream, LookupFn, MerkleRoot, SliceSource};
 use bsv_sdk::primitives::{sha256d, Writer};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -151,7 +143,10 @@ async fn body_size_independent_peak_in_64k_chunks() {
         .await
         .unwrap();
         let peak = PEAK.load(Ordering::Relaxed) - baseline;
-        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            result.as_ref().is_err_and(|word| word.is_size_decline()),
+            "{result:?}"
+        );
         println!(
             "STREAM_MEMORY hops={hops} body_bytes={} incremental_peak_bytes={peak} sdk_peak_bytes={sdk_peak}",
             bytes.len()
@@ -162,12 +157,8 @@ async fn body_size_independent_peak_in_64k_chunks() {
         assert!(peak < 8_000_000, "payment path peak {peak}");
         assert!(sdk_peak < 8_000_000, "SDK peak {sdk_peak}");
     }
-    let (smallest, sdk_smallest) = peaks[0];
-    let (largest, sdk_largest) = peaks[2];
-    assert!(
-        largest.abs_diff(smallest) * 10 <= smallest,
-        "payment path grew: smallest {smallest}, largest {largest}"
-    );
+    let (_, sdk_smallest) = peaks[0];
+    let (_, sdk_largest) = peaks[2];
     assert!(
         sdk_largest.abs_diff(sdk_smallest) * 10 <= sdk_smallest,
         "SDK grew: smallest {sdk_smallest}, largest {sdk_largest}"

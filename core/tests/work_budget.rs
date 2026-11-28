@@ -1,6 +1,7 @@
 /// The work-budget fixtures (the vectors as payments, honest chains of
-/// several widths and hops, a locktime, the hostile body) read the same
-/// subject and verdict as the reference read (`payment_subject_read.rs`).
+/// several widths and hops, a locktime) read the same subject and verdict as
+/// the reference read (`payment_subject_read.rs`); the hostile body is
+/// longer than the default figure and both reads decline its size.
 #[test]
 fn work_budget_fixtures_read_the_same_subject() {
     let doc: Value = serde_json::from_str(VECTORS).unwrap();
@@ -17,7 +18,24 @@ fn work_budget_fixtures_read_the_same_subject() {
         "honest with a locktime".into(),
         honest_with_lock(2, 2, 800_000),
     ));
-    payments.push(("hostile".into(), hostile(16).0));
+    // The hostile body (its subject alone is a megabyte) is longer than the
+    // default figure: both reads answer it with the size decline.
+    let (long, _) = hostile(16);
+    assert!(long.beef.len() > bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT);
+    assert!(bsv_middleware_core::payment_subject_txid(&long.beef)
+        .unwrap_err()
+        .is_size_decline());
+    assert!(bsv_middleware_core::verify_payment_output(
+        &long.server_key,
+        &long.sender,
+        &long.prefix,
+        &long.suffix,
+        &long.beef,
+        long.output_index,
+        long.required,
+    )
+    .unwrap()
+    .is_size_decline());
     let mut tally = subject_read::Tally::default();
     for (name, p) in &payments {
         for output_index in [p.output_index, 1, 2] {

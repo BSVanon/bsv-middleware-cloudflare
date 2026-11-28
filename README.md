@@ -46,9 +46,9 @@ Error codes, HTTP statuses, and all `x-bsv-auth-*` / `x-bsv-payment-*` header na
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.7.6"
+bsv-middleware-cloudflare = "0.7.7"
 # Runtime-free hosts:
-bsv-middleware-core = "0.4.5"
+bsv-middleware-core = "0.4.6"
 ```
 
 Both crates require bsv-rs 0.8.14 or later in 0.8.x (caret). Work limits are optional, default `None`. Every script a
@@ -92,6 +92,51 @@ A decline under a work limit names the resource and input as payer-side `Unverif
 400 `ERR_PAYMENT_INVALID` in the adapter, as a script that judges false is. A lone hashed leaf at a nonzero offset is refused by the
 SDK's `MerklePath`, with a payer-side refusal naming the offset. See [the migration](CHANGELOG.md).
 
+### A payment longer than this host reads: 413, not judged
+
+Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment (614,400, 600 KiB: the BEEF or
+transaction as bytes, whatever encoding carried it) and refuses a longer one **before** it parses or verifies any of
+it, before anything is claimed or handed to a wallet. A Worker's isolate is memory-limited, and a door bounds what it
+reads. A door that takes a slice compares the slice's length before any reader
+is built. A door that takes a source counts the bytes as it pulls them and pulls no further once it holds one byte
+past the figure; no reader sees a byte past it. The multipart transport's source (`PaymentPart::transaction()`) is the
+payment part alone: it is counted, and the request's other parts keep whatever the host allows. `split_multipart_payment`
+checks the base64 of the whole payment part, so a malformed encoding is the payer's 400 `ERR_MALFORMED_PAYMENT` at any
+figure a host names. The header door
+(`process_payment_with_storage`) counts the payment from its base64's length before decoding it. The cap is on the
+payment's part only.
+
+The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's. An ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+
+The core's reason is `UnverifiableReason::SizeNotJudged { size, budget }` (`size` where the door knows it: a slice's
+length; absent at a source door). `response_class()` answers it 413 `ERR_PAYMENT_SIZE`
+(`PaymentVerifyError::is_size_decline()`), with the JSON body of `PaymentVerifyError::size_decline_body()`:
+
+```json
+{"code":"ERR_PAYMENT_SIZE","description":"Not judged: this payment is 614401 bytes, and this host reads at most 614400 bytes of a payment: a bound of this host, not a rule of the chain, and no verdict on the payment. Pay with other coins. If this payment's size is unconfirmed ancestry, it will be smaller after the next block.","budget":614400,"size":614401}
+```
+
+Where the size is not known the body has no `size` and the description reads "Not judged: this payment is more than
+614400 bytes, the most this host reads of a payment: ...", the rest the same. It is never a 5xx and never served. The
+adapter's own doors and `response_class()` answer it by themselves. A host that maps `PaymentVerifyError` to a response
+with its own match adds one arm on `is_size_decline()` BEFORE its catch-all, beside the memory arm:
+
+```rust,ignore
+match &err {
+    // ... the host's arms before its catch-all (a 503 for `is_server_side()`, ...) ...
+    e if e.is_memory_decline() => (422, e.memory_decline_body().unwrap()),
+    e if e.is_size_decline() => (413, e.size_decline_body().unwrap()),
+    PaymentVerifyError::Unverifiable { .. } => /* the host's catch-all */,
+    // ...
+}
+```
+
+Each door logs one line per such decline, for a host to count them: `payment.not_judged code=ERR_PAYMENT_SIZE
+resource=Size size=<bytes or none> budget=<bytes> payer=<the sender's public identity key>`. A host that needs another
+figure names it with `verify_brc29_payment_budgeted_with_limits` (a slice) or `verify_brc29_payment_source_with_limits`
+(a source), each the `_with_memory_limit` function with a last `payment_bytes_limit: Option<usize>`; `None` means the
+default.
+
 ## Sources, multipart payments and work budgets
 
 Core callers add `work_limit: None` to `verify_brc29_payment` and
@@ -127,25 +172,9 @@ past from its ancestry. Mainnet and testnet activation heights follow the SV
 node's chain parameters. No candidate block time is guessed before CSV:
 pre-CSV time locks decline without explicit context from a custom service.
 
-Native release memory baseline on bsv-rs 0.5.0 (bytes):
-
-| Unproven hops | BEEF body | Adapter/core payment path peak | SDK reader alone peak |
-| --- | ---: | ---: | ---: |
-| 16 | 16,001,286 | 7,080,245 | 6,984,599 |
-| 64 | 64,004,742 | 7,109,677 | 7,012,711 |
-| 128 | 128,009,350 | 7,114,117 | 7,012,711 |
-
-All bodies verify. These are incremental native heap peaks above the caller's
-already-owned body, not total Worker memory or a multipart runtime measurement.
-Each hop has the same 1,000,005-byte unlocking script; the payment path receives
-64 KiB chunks. All peaks are below 8 MB, and the largest body's peaks are within
-0.5 percent of the smallest's (the test requires within 10 percent for both paths).
-The release witness proves independence from body size at these points; its floor
-is the largest transaction plus reader/index overhead. This replaces the design's
-guessed below-4-MB bound under the captain's ruling. The prior lane measured the
-64-hop SDK peak as 7,013,135 bytes; this witness samples before the validity assertion.
-The 30 MB multipart `wrangler dev` WrongScript witness and adapter 0.5.2 control
-are deferred to test-agent in the fleet wave.
+The door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment. The release witness
+`core/tests/stream_memory.rs` (ignored by default) runs the SDK's streaming reader alone over BEEF bodies of 16, 64 and
+128 MB, and expects the door to answer each of them 413 at the default.
 
 ## Quick start
 
@@ -272,10 +301,9 @@ proves, before any wallet call, that the payment *pays this server correctly* an
 `verify_brc29_payment_verified(..)` (0.5.0) answers the same with the subject's txid beside the amount
 (`VerifiedPayment { satoshis, txid }`), so a host records the payment without parsing the BEEF a second time.
 
-**A BEEF of any size.** A valid payment is never refused for its size or its counts (the owner's ruling of
-2026-10-09): the payment is read once through the streaming reader of bsv-rs 0.5 (0.5.0 at least), one element in
-hand, and a refusal of the bytes names the offset and the reader's kind. This crate carries no limit, no count bound
-and no 413.
+**The payment's bytes.** A payment of at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes is read once through the streaming
+reader of bsv-rs 0.5 (0.5.0 at least), one element in hand, and a refusal of the bytes names the offset and the
+reader's kind; a longer one is not judged, 413 `ERR_PAYMENT_SIZE` (above). This crate carries no count bound.
 
 The check runs, in order:
 
@@ -324,6 +352,7 @@ is the one predicate the table needs.
 | `NoHeaderService` | 500 | `ERR_SERVER_MISCONFIGURED` | fix the deployment |
 | `KeyDerivation` (the server's key) | 500 | the host's own | fix the deployment |
 | `Unverifiable { reason }`, `is_server_side()` (`HeaderLookupFailed`) | 503 | `ERR_HEADER_SERVICE_UNAVAILABLE` | kept: retry the SAME payment once the service answers |
+| `Unverifiable { reason }`, `is_size_decline()` (`SizeNotJudged`: longer than this host reads of a payment, not judged) | 413 | `ERR_PAYMENT_SIZE`, body `size_decline_body()` | kept: pay with other coins |
 | `Unverifiable { reason }`, `is_memory_decline()` (`MemoryNotJudged`: this host declined memory for a script, not judged) | 422 | `ERR_PAYMENT_MEMORY`, body `memory_decline_body()` | kept: present it again once that transaction has its proof, or pay with other coins |
 | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused` including work declines naming the input, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`) | 400 | `ERR_PAYMENT_INVALID` | kept: send another payment |
 | `Underpaid`, `WrongScript`, `RootMismatch` | 400 | `ERR_PAYMENT_INVALID` | kept |
@@ -388,7 +417,7 @@ and a write at one edge reaches the others after about 60 seconds.
 A DO auth backend does not change the payment backend; select D1 separately.
 
 ```toml
-bsv-middleware-cloudflare = { version = "0.7.6", features = ["d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.7.7", features = ["d1-claims"] }
 ```
 
 ## Session storage backends
