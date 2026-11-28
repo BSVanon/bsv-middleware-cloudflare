@@ -21,11 +21,11 @@
 //! kind (the posture of 2026-10-09, "a BEEF of any size").
 //!
 //! One reason is not a verdict at all: [`UnverifiableReason::MemoryNotJudged`],
-//! a script that passed the host's own memory bound while it ran (a bound of
-//! the host, not a rule of the chain). It names the unproven transaction
-//! and input whose script passed it and the budget in force; a host asks
-//! [`PaymentVerdict::is_memory_decline`] and answers it as "not judged",
-//! never as a payment to discard.
+//! the host declined memory for a script while it ran (a bound of the host,
+//! not a rule of the chain). It names the unproven transaction (the payment
+//! itself or one of its ancestors) and the input whose script it was, and
+//! the budget in force; a host asks [`PaymentVerdict::is_memory_decline`]
+//! and answers it as "not judged", never as a payment to discard.
 
 use std::fmt;
 
@@ -68,8 +68,8 @@ pub enum PaymentVerdict {
 ///
 /// No reason is a size or a count: a payment is refused for what its bytes
 /// say, never for how many they are. [`MemoryNotJudged`](Self::MemoryNotJudged)
-/// names the host's memory bound a script passed while it ran, not a size of
-/// the payment, and is no verdict on it.
+/// names the host's memory bound, under which a script was declined memory
+/// while it ran, not a size of the payment, and is no verdict on it.
 ///
 /// Non-exhaustive: a reason may be added in a minor release, so a match on
 /// it carries a catch-all arm. The six words of [`PaymentVerdict`] are the
@@ -121,28 +121,34 @@ pub enum UnverifiableReason {
         /// Why, as the reader says it.
         why: String,
     },
-    /// NOT JUDGED: the script of an unproven transaction in the payment
-    /// (the subject, or an ancestor the BEEF carries without a proof) passed
-    /// THIS HOST's memory bound while it ran: a stack, the alt stack, or one
-    /// element past `budget` bytes. The bound is the host's own (the budget
-    /// the verifier was given, [`DEFAULT_STACK_MEMORY_LIMIT`](crate::DEFAULT_STACK_MEMORY_LIMIT)
-    /// unless the host named another), not a rule of the chain, so this is
-    /// no verdict on the payment: the script was not judged, and a wallet
-    /// keeps the coins it spends. The reference verifier runs under no such
-    /// ceiling and names no budget here. The way out: pay with coins whose
-    /// ancestry is proven, or present the same payment again once `txid`
-    /// has its proof. A refusal (fail closed), never served, never
-    /// server-side; [`is_memory_decline`](Self::is_memory_decline) names it.
-    /// A decline under a WORK bound stays [`SpendRefused`](Self::SpendRefused).
+    /// NOT JUDGED: this host declined memory for the script of an input of
+    /// an unproven transaction in the payment's BEEF: the payment itself (the
+    /// subject), or an ancestor the BEEF carries without a proof. bsv-rs runs
+    /// the scripts of a transaction only when it carries no merkle path of its
+    /// own, so a transaction with its proof is never named here. The decline
+    /// is the interpreter's under THIS HOST's per-stack memory budget (a
+    /// stack, the alt stack, or one element, refused before the step that
+    /// would need it): the budget the verifier was given,
+    /// [`DEFAULT_STACK_MEMORY_LIMIT`](crate::DEFAULT_STACK_MEMORY_LIMIT)
+    /// unless the host named another. The bound is a bound of this host, not
+    /// a rule of the chain, so this is no verdict on the payment: the script
+    /// was not judged. The reference verifier runs under no such ceiling and
+    /// names no budget here. The ways out, the first free: present this
+    /// payment again once `txid` has its proof (when `txid` is the payment
+    /// itself, once it is mined), or pay with other coins. A refusal (fail
+    /// closed), never served, never server-side;
+    /// [`is_memory_decline`](Self::is_memory_decline) names it. Its text is
+    /// the description a host gives the payer. A decline under a WORK bound
+    /// stays [`SpendRefused`](Self::SpendRefused).
     MemoryNotJudged {
         /// The offset of the input in the payment's bytes.
         offset: u64,
         /// The transaction whose script was running (display hex), as the
         /// reader hashed it from the payer's own bytes.
         txid: String,
-        /// Its input whose script passed the bound, as the reader names it.
+        /// Its input whose script was declined memory, as the reader names it.
         input: Option<u32>,
-        /// The bound passed, as bsv-rs names the resource: `Stack`,
+        /// The resource of the decline, as bsv-rs names it: `Stack`,
         /// `AltStack` or `ElementSize`.
         resource: String,
         /// The budget in force, in bytes.
@@ -218,8 +224,8 @@ impl UnverifiableReason {
         )
     }
 
-    /// `true` for [`MemoryNotJudged`](Self::MemoryNotJudged) alone: a
-    /// script passed the host's memory bound and was not judged. A host
+    /// `true` for [`MemoryNotJudged`](Self::MemoryNotJudged) alone: the
+    /// host declined memory for a script, which was not judged. A host
     /// answers it as its own "not judged" (the adapter: 422
     /// `ERR_PAYMENT_MEMORY`), never as a payment the payer must discard.
     pub fn is_memory_decline(&self) -> bool {
@@ -251,18 +257,17 @@ impl fmt::Display for UnverifiableReason {
             Self::MemoryNotJudged {
                 txid,
                 input,
-                resource,
                 budget,
-                attempted,
                 ..
             } => {
-                write!(f, "not judged: the script of unproven transaction {txid} ")?;
-                if let Some(input) = input {
-                    write!(f, "input {input} ")?;
+                write!(f, "Not judged: this host declined memory for ")?;
+                match input {
+                    Some(input) => write!(f, "the script of input {input} of transaction {txid}")?,
+                    None => write!(f, "a script of transaction {txid}")?,
                 }
                 write!(
                     f,
-                    "passed this host's memory bound ({resource}: {attempted} bytes against a budget of {budget}), a bound of this host and not a rule of the chain, so this is no verdict on the payment; pay with coins whose ancestry is proven, or present this payment again once transaction {txid} has its proof"
+                    ", an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
                 )
             }
             Self::MalformedTransaction(e) => write!(f, "payment transaction unreadable: {e}"),
@@ -623,15 +628,22 @@ mod tests {
         };
         assert!(decline.is_memory_decline() && decline.is_refused());
         assert!(!decline.is_server_side_unverifiable());
-        let s = decline.to_string();
-        assert!(
-            s.contains("not judged")
-                && s.contains("transaction ef input 2")
-                && s.contains("Stack: 1000002 bytes against a budget of 1000000")
-                && s.contains("not a rule of the chain")
-                && s.contains("no verdict on the payment")
-                && s.contains("pay with coins whose ancestry is proven, or present this payment again once transaction ef has its proof"),
-            "{s}"
+        assert_eq!(
+            decline.to_string(),
+            "Payment not verified: Not judged: this host declined memory for the script of input 2 of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof, or pay with other coins."
+        );
+        // The input not known: "a script of transaction", nothing else moves.
+        assert_eq!(
+            UnverifiableReason::MemoryNotJudged {
+                offset: 40,
+                txid: "ef".into(),
+                input: None,
+                resource: "ElementSize".into(),
+                budget: 1_000_000,
+                attempted: 1_000_002,
+            }
+            .to_string(),
+            "Not judged: this host declined memory for a script of transaction ef, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction ef has its proof, or pay with other coins."
         );
         assert!(!PaymentVerdict::Unverifiable {
             reason: lookup_failed()

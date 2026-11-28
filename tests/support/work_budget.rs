@@ -939,14 +939,10 @@ fn assert_not_judged_422(
     assert_eq!(body["input"], 1, "{door}");
     assert_eq!(body.as_object().unwrap().len(), 6, "{door}: {body}");
     let description = body["description"].as_str().unwrap();
-    assert!(
-        description.contains("host's memory bound")
-            && description.contains("not a rule of the chain")
-            && description.contains("no verdict on the payment")
-            && description.contains(&format!(
-                "pay with coins whose ancestry is proven, or present this payment again once transaction {txid} has its proof"
-            )),
-        "{door}: {description}"
+    assert_eq!(
+        description,
+        not_judged_description(txid, 1, 1_000_000),
+        "{door}"
     );
     let lower = description.to_lowercase();
     for word in ["invalid", "bad", "malformed", "rejected"] {
@@ -968,6 +964,43 @@ async fn each_memory_resource_is_not_judged_422_with_its_body_at_every_adapter_d
                 shown = true;
             }
         }
+    }
+}
+
+/// The decline's one description, word for word, with this door's values.
+fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
+    format!(
+        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+    )
+}
+
+/// One description whether the transaction named is the payment itself (its
+/// own input 1 ran the script) or an unproven ancestor of it: the 422 body at
+/// every adapter door carries the same sentence, naming that transaction.
+#[tokio::test]
+async fn the_description_is_one_sentence_for_the_payment_itself_and_for_an_ancestor() {
+    for ancestor in [false, true] {
+        let (lock, attempted) = memory_lock("Stack");
+        let (p, txid) = declining(lock, ancestor);
+        let case = if ancestor {
+            "an unproven ancestor"
+        } else {
+            "the payment itself"
+        };
+        let doors = adapter_doors(&p).await;
+        assert_eq!(doors.len(), 9);
+        let mut shown = Value::Null;
+        for (door, answer) in doors {
+            let error = answer.expect_err(door);
+            assert_not_judged_422(door, &error, &txid, "Stack", attempted);
+            shown = error.memory_decline_body().unwrap()["description"].clone();
+            assert_eq!(
+                shown,
+                not_judged_description(&txid, 1, 1_000_000),
+                "{case} {door}"
+            );
+        }
+        println!("description, {case}: {}", shown.as_str().unwrap());
     }
 }
 

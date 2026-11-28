@@ -69,21 +69,32 @@
 //! the named opt-out's own `Unverifiable` through
 //! [`verify_brc29_payment_structural_only`].
 //!
-//! ## A script past the host's memory bound: not judged
+//! ## A script this host declines memory for: not judged
 //!
 //! Every verifying door holds each script it runs to a per-stack memory
 //! budget ([`DEFAULT_STACK_MEMORY_LIMIT`] unless the host names another). A
-//! script that passes it is NOT JUDGED: the bound is this host's, not a rule
-//! of the chain, and the answer is no verdict on the payment. The core names
-//! it [`UnverifiableReason::MemoryNotJudged`], with the unproven transaction
-//! whose script was running and its input (hashed and read from the payer's
-//! own bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the
-//! budget in force. This adapter answers it 422 [`ERR_PAYMENT_MEMORY`] with
-//! the JSON body of [`PaymentVerifyError::memory_decline_body`]
-//! (`code`, `description`, `resource`, `budget`, `txid`, `input`); the
-//! description gives the way out: pay with coins whose ancestry is proven,
-//! or present the same payment again once that transaction has its proof.
-//! It is never a 5xx and never served. Each door logs one line per such
+//! script the host declines memory for under it is NOT JUDGED: the bound is
+//! this host's, not a rule of the chain, and the answer is no verdict on the
+//! payment. The core names it [`UnverifiableReason::MemoryNotJudged`], with
+//! the unproven transaction whose script was running (the payment itself or
+//! one of its ancestors; bsv-rs runs no script of a transaction that carries
+//! its own merkle path) and its input (hashed and read from the payer's own
+//! bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the budget
+//! in force. This adapter answers it 422 [`ERR_PAYMENT_MEMORY`] with the
+//! JSON body of [`PaymentVerifyError::memory_decline_body`] (`code`,
+//! `description`, `resource`, `budget`, `txid`, `input`), whose description
+//! is one sentence:
+//!
+//! > Not judged: this host declined memory for the script of input {input}
+//! > of transaction {txid}, an unproven transaction in this payment's BEEF
+//! > (the payment itself or one of its ancestors). This host's memory bound
+//! > is {budget} bytes per stack: a bound of this host, not a rule of the
+//! > chain, and no verdict on the payment. Present this payment again once
+//! > transaction {txid} has its proof, or pay with other coins.
+//!
+//! The two ways out, the free one first: present the same payment again once
+//! that transaction has its proof, or pay with other coins. It is never a 5xx
+//! and never served. Each door logs one line per such
 //! decline (`payment.not_judged code=ERR_PAYMENT_MEMORY resource=... txid=...
 //! input=... payer=<the sender's public identity key>`), for a host to count
 //! them. The reference verifier runs under no such ceiling and names no
@@ -160,7 +171,7 @@ use serde::Deserialize;
 /// verifier. The core's constant, re-exported.
 pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
 
-/// The code of the one answer to a script past the host's memory bound
+/// The code of the one answer to a script this host declines memory for
 /// (HTTP 422): not judged, never a verdict on the payment
 /// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::memory_decline_body`]).
 pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
@@ -232,8 +243,8 @@ pub enum PaymentVerifyError {
     /// Payer-side (invalid BEEF bytes, a spend the interpreter refused, no
     /// proof, no such output, no transaction, a sender key that does not
     /// derive): 400-class, the quote kept, the client sends another payment.
-    /// Not judged ([`UnverifiableReason::MemoryNotJudged`], a script past
-    /// this host's memory bound, [`is_memory_decline`](Self::is_memory_decline)):
+    /// Not judged ([`UnverifiableReason::MemoryNotJudged`], a script this
+    /// host declined memory for, [`is_memory_decline`](Self::is_memory_decline)):
     /// 422 [`ERR_PAYMENT_MEMORY`], no verdict on the payment.
     Unverifiable { reason: UnverifiableReason },
     /// The payment's byte source failed while it was being read: never for
@@ -274,19 +285,35 @@ impl PaymentVerifyError {
     }
 
     /// `true` for [`Unverifiable`](Self::Unverifiable) with
-    /// [`UnverifiableReason::MemoryNotJudged`]: a script passed this host's
-    /// memory bound and was not judged. Answered 422 [`ERR_PAYMENT_MEMORY`]
+    /// [`UnverifiableReason::MemoryNotJudged`]: this host declined memory for
+    /// a script, which was not judged. Answered 422 [`ERR_PAYMENT_MEMORY`]
     /// with [`memory_decline_body`](Self::memory_decline_body).
     pub fn is_memory_decline(&self) -> bool {
         matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_memory_decline())
     }
 
     /// The JSON body of the 422 [`ERR_PAYMENT_MEMORY`] answer, for a memory
-    /// decline alone (`None` for every other error): `code`, `description`
-    /// (that a host's memory bound was passed, not a rule of the chain, and
-    /// the way out), `resource`, `budget` (the budget in force, bytes),
-    /// `txid` (the unproven transaction whose script was running) and
-    /// `input` (its input).
+    /// decline alone (`None` for every other error): `code`, `description`,
+    /// `resource`, `budget` (the budget in force at this door, bytes),
+    /// `txid` (the unproven transaction whose script was running: the
+    /// payment itself or one of its ancestors) and `input` (its input).
+    ///
+    /// The description is the reason's text, one sentence: "Not judged: this
+    /// host declined memory for the script of input {input} of transaction
+    /// {txid}, an unproven transaction in this payment's BEEF (the payment
+    /// itself or one of its ancestors). This host's memory bound is {budget}
+    /// bytes per stack: a bound of this host, not a rule of the chain, and no
+    /// verdict on the payment. Present this payment again once transaction
+    /// {txid} has its proof, or pay with other coins." (With the input not
+    /// known, "for a script of transaction {txid}".) The ways out, the free
+    /// one first: the same payment once `txid` has its proof, or other coins.
+    ///
+    /// A host that maps [`PaymentVerifyError`] to a response itself answers
+    /// this body only once it has an arm for it before its catch-all:
+    ///
+    /// ```rust,ignore
+    /// e if e.is_memory_decline() => (422, e.memory_decline_body().unwrap()),
+    /// ```
     pub fn memory_decline_body(&self) -> Option<serde_json::Value> {
         let PaymentVerifyError::Unverifiable { reason } = self else {
             return None;
@@ -1956,7 +1983,7 @@ mod tests {
         .unwrap_err()
     }
 
-    /// A script past the host's memory bound: 422 `ERR_PAYMENT_MEMORY`, the
+    /// A script this host declines memory for: 422 `ERR_PAYMENT_MEMORY`, the
     /// body's six fields, a description with the way out and none of a bad
     /// transaction's words; never 5xx, never served.
     #[test]
@@ -1978,14 +2005,13 @@ mod tests {
                     "input": 1,
                 })
             );
-            for words in [
-                "host's memory bound",
-                "not a rule of the chain",
-                "no verdict on the payment",
-                "pay with coins whose ancestry is proven, or present this payment again once transaction",
-            ] {
-                assert!(description.contains(words), "{words}: {description}");
-            }
+            assert_eq!(
+                description,
+                format!(
+                    "Not judged: this host declined memory for the script of input 1 of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof, or pay with other coins.",
+                    t = "ab".repeat(32)
+                )
+            );
             let lower = format!("{description} {error}").to_lowercase();
             for word in [
                 "invalid",
@@ -2007,6 +2033,14 @@ mod tests {
             },
         })
         .unwrap_err();
+        // The input not known: "a script of transaction", nothing else moves.
+        assert_eq!(
+            memory_decline("Stack", None).memory_decline_body().unwrap()["description"],
+            format!(
+                "Not judged: this host declined memory for a script of transaction {t}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {t} has its proof, or pay with other coins.",
+                t = "ab".repeat(32)
+            )
+        );
         assert!(!refused.is_memory_decline());
         assert_eq!(refused.memory_decline_body(), None);
         assert_eq!(refused.response_class(), (400, "ERR_PAYMENT_INVALID"));

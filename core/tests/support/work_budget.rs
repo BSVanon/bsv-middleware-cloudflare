@@ -861,9 +861,18 @@ fn assert_memory_decline(word: &PaymentVerdict) {
     assert!(!word.is_server_side_unverifiable(), "{word:?}");
     let reason = word.to_string();
     assert!(
-        reason.contains("not judged") && reason.contains("a budget of 1000000"),
+        reason.contains(
+            "Not judged: this host declined memory for the script of input 0 of transaction "
+        ) && reason.contains("This host's memory bound is 1000000 bytes per stack"),
         "{reason}"
     );
+}
+
+/// The decline's one description, word for word, with this door's values.
+fn not_judged_description(txid: &str, input: u32, budget: u64) -> String {
+    format!(
+        "Not judged: this host declined memory for the script of input {input} of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+    )
 }
 
 /// The typed reason of a memory decline: the transaction whose script was
@@ -891,13 +900,13 @@ fn assert_not_judged(word: &PaymentVerdict, txid: &str, resource: &str, budget: 
     );
     assert!(word.is_memory_decline() && word.is_refused(), "{resource}");
     assert!(!word.is_server_side_unverifiable(), "{resource}");
-    let text = word.to_string();
-    assert!(
-        text.contains("host's memory bound")
-            && text.contains("not a rule of the chain")
-            && text.contains("pay with coins whose ancestry is proven")
-            && text.contains(&format!("once transaction {txid} has its proof")),
-        "{text}"
+    let PaymentVerdict::Unverifiable { reason } = word else {
+        unreachable!()
+    };
+    assert_eq!(
+        reason.to_string(),
+        not_judged_description(txid, 1, budget),
+        "{resource}"
     );
 }
 

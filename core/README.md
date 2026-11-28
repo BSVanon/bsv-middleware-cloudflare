@@ -18,20 +18,44 @@ The crates set no work bound themselves; every script is held to
 host names another figure; bsv-rs advisory GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB
 isolate is 8,000,000.
 
-A script that passes that budget is **not judged**: the budget is the host's memory
-bound, not a rule of the chain, and the answer is no verdict on the payment. It is
-`Unverifiable` with `UnverifiableReason::MemoryNotJudged { offset, txid, input,
-resource, budget, attempted }`: the unproven transaction whose script was running
-and its input (from the payer's own bytes), the resource (`Stack`, `AltStack`,
-`ElementSize`) and the budget in force; `PaymentVerdict::is_memory_decline()` names
-it. Its text gives the way out: pay with coins whose ancestry is proven, or present
-this payment again once that transaction has its proof. The adapter answers it 422
-`ERR_PAYMENT_MEMORY`. The reference verifier runs under no such ceiling and names no
-budget here. A host on the core counts these declines from the typed reason:
+A script this host declines memory for under that budget is **not judged**: the
+budget is the host's memory bound, not a rule of the chain, and the answer is no
+verdict on the payment. It is `Unverifiable` with
+`UnverifiableReason::MemoryNotJudged { offset, txid, input, resource, budget,
+attempted }`: the unproven transaction whose script was running, which is the
+payment itself or one of its ancestors (bsv-rs runs the scripts of a transaction
+only when it carries no merkle path of its own), and its input (from the payer's own
+bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the budget in force;
+`PaymentVerdict::is_memory_decline()` names it. Its text (`reason.to_string()`) is
+the description to give the payer, one sentence with the two ways out, the free one
+first:
+
+> Not judged: this host declined memory for the script of input 1 of transaction
+> \<txid\>, an unproven transaction in this payment's BEEF (the payment itself or one
+> of its ancestors). This host's memory bound is 1000000 bytes per stack: a bound of
+> this host, not a rule of the chain, and no verdict on the payment. Present this
+> payment again once transaction \<txid\> has its proof, or pay with other coins.
+
+The adapter answers it 422 `ERR_PAYMENT_MEMORY`. The reference verifier runs under no
+such ceiling and names no budget here. A host on the core answers and counts these
+declines from the typed reason, with the adapter's own body and log line:
 
 ```rust,ignore
-if let PaymentVerdict::Unverifiable { reason: UnverifiableReason::MemoryNotJudged { txid, input, resource, .. } } = &verdict {
-    log::warn!("payment.not_judged code=ERR_PAYMENT_MEMORY resource={resource} txid={txid} input={input:?} payer={sender_identity_key}");
+if let PaymentVerdict::Unverifiable { reason } = &verdict {
+    if let UnverifiableReason::MemoryNotJudged { txid, input, resource, budget, .. } = reason {
+        let at = input.map_or_else(|| "none".to_string(), |i| i.to_string());
+        log::warn!("payment.not_judged code=ERR_PAYMENT_MEMORY resource={resource} txid={txid} input={at} payer={sender_identity_key}");
+        // 422, before any catch-all arm; the description is the sentence above.
+        let body = serde_json::json!({
+            "code": "ERR_PAYMENT_MEMORY",
+            "description": reason.to_string(),
+            "resource": resource,
+            "budget": budget,
+            "txid": txid,
+            "input": input,
+        });
+        return respond(422, body);
+    }
 }
 ```
 

@@ -36,7 +36,7 @@
 //!    ([`InvalidBeef`](UnverifiableReason::InvalidBeef),
 //!    [`SpendRefused`](UnverifiableReason::SpendRefused), or
 //!    [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged) for a script
-//!    that passed the host's memory bound: not judged);
+//!    the host declined memory for under its memory bound: not judged);
 //! 2. the subject (the Atomic BEEF's named transaction, else the last raw
 //!    transaction) has output `output_index`, else `Unverifiable`
 //!    ([`OutputMissing`](UnverifiableReason::OutputMissing)); the output's
@@ -228,9 +228,10 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 /// ceiling. An ordinary payment's scripts hold well under a kilobyte of
 /// stack, so no ordinary payment is near it. bsv-rs's own default,
 /// 32,000,000 bytes, is above what an isolate can afford, so this door never
-/// leaves the budget to it. An input whose stack would pass the budget is
-/// not judged: [`UnverifiableReason::MemoryNotJudged`], naming the
-/// transaction and input whose script passed it and this budget. The bound
+/// leaves the budget to it. An input whose script the interpreter declines
+/// memory for under the budget is not judged:
+/// [`UnverifiableReason::MemoryNotJudged`], naming the unproven transaction
+/// (the payment itself or one of its ancestors), the input and this budget. The bound
 /// is this host's, not a rule of the chain, and the answer is no verdict on
 /// the script or the payment; the reference verifier runs under no such
 /// ceiling and names no budget here.
@@ -915,9 +916,9 @@ mod tests {
             assert!(!reason.is_server_side());
             let text = reason.to_string();
             assert!(text.contains("input 3"), "{text}");
-            assert!(text.contains(&format!("{resource:?}")), "{text}");
             assert!(!text.contains("invalid"), "{text}");
             if resource == ScriptResource::Work {
+                assert!(text.contains(&format!("{resource:?}")), "{text}");
                 assert!(!verdict.is_memory_decline());
                 assert!(matches!(
                     reason,
@@ -943,16 +944,12 @@ mod tests {
                 }
             );
             let txid = "07".repeat(32);
-            for word in [
-                "not judged",
-                "host's memory bound",
-                "not a rule of the chain",
-                "ancestry is proven",
-                "has its proof",
-                txid.as_str(),
-            ] {
-                assert!(text.contains(word), "{word}: {text}");
-            }
+            assert_eq!(
+                text,
+                format!(
+                    "Not judged: this host declined memory for the script of input 3 of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is 10 bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+                )
+            );
             for word in ["invalid", "bad", "malformed", "rejected"] {
                 assert!(!text.to_lowercase().contains(word), "{word}: {text}");
             }
