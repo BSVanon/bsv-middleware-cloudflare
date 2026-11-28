@@ -256,7 +256,7 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 /// its figure. The bound is this host's, not a rule of the
 /// chain, and the answer is no verdict on the payment.
 ///
-/// The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+/// The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
 ///
 /// Every verifying function of this crate applies it; a host that needs
 /// another figure names it with [`verify_brc29_payment_stream_with_limits`].

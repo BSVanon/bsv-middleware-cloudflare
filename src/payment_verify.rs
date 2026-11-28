@@ -149,7 +149,7 @@
 //! judged, so it is not malformed. The default here is lower than the
 //! reference's.
 //!
-//! The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+//! The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
 //!
 //! ## Header service: required
 //!
@@ -234,7 +234,7 @@ pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
 /// A Worker's isolate is memory-limited, and a door bounds what it reads.
 /// The core's constant, re-exported.
 ///
-/// The figure is provisional: it is read again at this crate's next bsv-rs pin and raised to the door's natural figure then.
+/// The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
 pub use bsv_middleware_core::DEFAULT_PAYMENT_BYTES_LIMIT;
 
 /// The code of the one answer to a payment longer than the most this host
