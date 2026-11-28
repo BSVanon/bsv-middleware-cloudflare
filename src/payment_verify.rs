@@ -33,6 +33,7 @@
 //! | `Verified { satoshis }` | `Ok(satoshis)` | serve |
 //! | `NoHeaderService` | `Err(NoHeaderService)` | 500 `ERR_SERVER_MISCONFIGURED`: a misconfiguration, fix the deployment |
 //! | `Unverifiable { reason }`, `reason.is_server_side()` (`HeaderLookupFailed`) | `Err(Unverifiable { reason })`, warning logged | 503 `ERR_HEADER_SERVICE_UNAVAILABLE`, the quote kept: retry the SAME payment later |
+//! | `Unverifiable { reason }`, `reason.is_memory_decline()` (`MemoryNotJudged`) | `Err(Unverifiable { reason })`, one `payment.not_judged` line logged | 422 `ERR_PAYMENT_MEMORY` with [`PaymentVerifyError::memory_decline_body`]: NOT JUDGED at this host's memory bound, no verdict on the payment |
 //! | `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused`, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, `KeyDerivation` of the sender's key) | `Err(Unverifiable { reason })` | 400 `ERR_PAYMENT_INVALID`, the quote kept: send another payment |
 //! | `Underpaid { paid, required }` | `Err(Underpaid { satoshis: paid, required })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
 //! | `WrongScript { expected, actual }` | `Err(WrongScript { expected, actual })` | 400 `ERR_PAYMENT_INVALID`, the quote kept |
@@ -67,6 +68,27 @@
 //! and match them; none of the six may be served on but `Verified`, except
 //! the named opt-out's own `Unverifiable` through
 //! [`verify_brc29_payment_structural_only`].
+//!
+//! ## A script past the host's memory bound: not judged
+//!
+//! Every verifying door holds each script it runs to a per-stack memory
+//! budget ([`DEFAULT_STACK_MEMORY_LIMIT`] unless the host names another). A
+//! script that passes it is NOT JUDGED: the bound is this host's, not a rule
+//! of the chain, and the answer is no verdict on the payment. The core names
+//! it [`UnverifiableReason::MemoryNotJudged`], with the unproven transaction
+//! whose script was running and its input (hashed and read from the payer's
+//! own bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the
+//! budget in force. This adapter answers it 422 [`ERR_PAYMENT_MEMORY`] with
+//! the JSON body of [`PaymentVerifyError::memory_decline_body`]
+//! (`code`, `description`, `resource`, `budget`, `txid`, `input`); the
+//! description gives the way out: pay with coins whose ancestry is proven,
+//! or present the same payment again once that transaction has its proof.
+//! It is never a 5xx and never served. Each door logs one line per such
+//! decline (`payment.not_judged code=ERR_PAYMENT_MEMORY resource=... txid=...
+//! input=... payer=<the sender's public identity key>`), for a host to count
+//! them. The reference verifier runs under no such ceiling and names no
+//! budget here. A decline under a WORK bound is unchanged:
+//! `SpendRefused`, 400 `ERR_PAYMENT_INVALID`.
 //!
 //! ## Header service: required
 //!
@@ -138,6 +160,11 @@ use serde::Deserialize;
 /// verifier. The core's constant, re-exported.
 pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
 
+/// The code of the one answer to a script past the host's memory bound
+/// (HTTP 422): not judged, never a verdict on the payment
+/// ([`PaymentVerifyError::response_class`], [`PaymentVerifyError::memory_decline_body`]).
+pub const ERR_PAYMENT_MEMORY: &str = "ERR_PAYMENT_MEMORY";
+
 /// Placeholder header-service base URL: **never a working default.**
 ///
 /// `.invalid` is a reserved top-level domain (RFC 2606) that never resolves.
@@ -170,7 +197,9 @@ pub const DEFAULT_CHAINTRACKS_URL: &str = "https://chaintracks.invalid";
 /// `OutputMissing`, `InvalidBeef`, `SpendRefused`, `NoProof`), every one of
 /// them payer-side. A host's match: `NoHeaderService` and the server's
 /// `KeyDerivation` 500 (the host's own, as is `Source`), `Unverifiable` with
-/// `is_server_side()` 503, everything else 400 (the payer's, quote kept).
+/// `is_server_side()` 503, `Unverifiable` with `is_memory_decline()` 422
+/// [`ERR_PAYMENT_MEMORY`] (not judged at this host's memory bound), everything
+/// else 400 (the payer's, quote kept).
 #[derive(Debug)]
 pub enum PaymentVerifyError {
     /// The output's locking script does not pay the server's derived key.
@@ -203,6 +232,9 @@ pub enum PaymentVerifyError {
     /// Payer-side (invalid BEEF bytes, a spend the interpreter refused, no
     /// proof, no such output, no transaction, a sender key that does not
     /// derive): 400-class, the quote kept, the client sends another payment.
+    /// Not judged ([`UnverifiableReason::MemoryNotJudged`], a script past
+    /// this host's memory bound, [`is_memory_decline`](Self::is_memory_decline)):
+    /// 422 [`ERR_PAYMENT_MEMORY`], no verdict on the payment.
     Unverifiable { reason: UnverifiableReason },
     /// The payment's byte source failed while it was being read: never for
     /// bytes in hand (the 0.5.0 functions take a slice); the arm a host that
@@ -221,6 +253,9 @@ impl PaymentVerifyError {
             Self::Unverifiable { reason } if reason.is_server_side() => {
                 (503, "ERR_HEADER_SERVICE_UNAVAILABLE")
             }
+            Self::Unverifiable { reason } if reason.is_memory_decline() => {
+                (422, ERR_PAYMENT_MEMORY)
+            }
             Self::Unverifiable { .. }
             | Self::WrongScript { .. }
             | Self::Underpaid { .. }
@@ -236,6 +271,73 @@ impl PaymentVerifyError {
     /// misconfiguration, the host's 500, not a transient condition.
     pub fn is_server_side(&self) -> bool {
         matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_server_side())
+    }
+
+    /// `true` for [`Unverifiable`](Self::Unverifiable) with
+    /// [`UnverifiableReason::MemoryNotJudged`]: a script passed this host's
+    /// memory bound and was not judged. Answered 422 [`ERR_PAYMENT_MEMORY`]
+    /// with [`memory_decline_body`](Self::memory_decline_body).
+    pub fn is_memory_decline(&self) -> bool {
+        matches!(self, PaymentVerifyError::Unverifiable { reason } if reason.is_memory_decline())
+    }
+
+    /// The JSON body of the 422 [`ERR_PAYMENT_MEMORY`] answer, for a memory
+    /// decline alone (`None` for every other error): `code`, `description`
+    /// (that a host's memory bound was passed, not a rule of the chain, and
+    /// the way out), `resource`, `budget` (the budget in force, bytes),
+    /// `txid` (the unproven transaction whose script was running) and
+    /// `input` (its input).
+    pub fn memory_decline_body(&self) -> Option<serde_json::Value> {
+        let PaymentVerifyError::Unverifiable { reason } = self else {
+            return None;
+        };
+        let UnverifiableReason::MemoryNotJudged {
+            txid,
+            input,
+            resource,
+            budget,
+            ..
+        } = reason
+        else {
+            return None;
+        };
+        Some(serde_json::json!({
+            "code": ERR_PAYMENT_MEMORY,
+            "description": reason.to_string(),
+            "resource": resource,
+            "budget": budget,
+            "txid": txid,
+            "input": input,
+        }))
+    }
+}
+
+/// The one line a memory decline leaves at the door, for a host to count:
+/// the code, the resource, the transaction and input whose script passed the
+/// bound, and the payer's public identity key. `None` for every other reason.
+fn not_judged_line(reason: &UnverifiableReason, payer: &str) -> Option<String> {
+    let UnverifiableReason::MemoryNotJudged {
+        txid,
+        input,
+        resource,
+        ..
+    } = reason
+    else {
+        return None;
+    };
+    let input = input.map_or_else(|| "none".to_string(), |i| i.to_string());
+    Some(format!(
+        "payment.not_judged code={ERR_PAYMENT_MEMORY} resource={resource} txid={txid} input={input} payer={payer}"
+    ))
+}
+
+/// Logs [`not_judged_line`] for a memory decline: one line per decline, at
+/// the door that holds the payer's identity key.
+fn note_not_judged(verdict: &PaymentVerdict, payer: &str) {
+    if let PaymentVerdict::Unverifiable { reason } = verdict {
+        if let Some(line) = not_judged_line(reason, payer) {
+            warn_log(&line);
+        }
     }
 }
 
@@ -730,7 +832,7 @@ pub async fn verify_brc29_payment_verdict<H: HeaderService + ?Sized>(
     required_satoshis: u64,
     service: Option<&H>,
 ) -> std::result::Result<PaymentVerdict, PaymentVerifyError> {
-    Ok(bsv_middleware_core::verify_brc29_payment(
+    let verdict = bsv_middleware_core::verify_brc29_payment(
         server_key,
         sender_identity_key,
         derivation_prefix,
@@ -741,7 +843,9 @@ pub async fn verify_brc29_payment_verdict<H: HeaderService + ?Sized>(
         service,
         None,
     )
-    .await?)
+    .await?;
+    note_not_judged(&verdict, sender_identity_key);
+    Ok(verdict)
 }
 
 /// [`verify_brc29_payment`] with the header lookup supplied by the caller
@@ -892,6 +996,7 @@ pub async fn verify_brc29_payment_verified(
         // The core's refusal side never carries `Verified`; `accept_verdict`
         // renders the five refusal words.
         Err(word) => {
+            note_not_judged(&word, sender_identity_key);
             Err(accept_verdict(word).expect_err("the core's refusal side never carries Verified"))
         }
     }
@@ -961,8 +1066,10 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
 /// means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's own 32,000,000-byte
 /// default. A spend declined under the budget is
 /// [`PaymentVerifyError::Unverifiable`] with
-/// [`UnverifiableReason::SpendRefused`] (400 `ERR_PAYMENT_INVALID`, the
-/// payer's), as a work-limit decline is.
+/// [`UnverifiableReason::MemoryNotJudged`]: not judged at this host's bound,
+/// answered 422 [`ERR_PAYMENT_MEMORY`]
+/// ([`PaymentVerifyError::memory_decline_body`]). A work-limit decline stays
+/// [`UnverifiableReason::SpendRefused`] (400 `ERR_PAYMENT_INVALID`).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_budgeted_with_memory_limit(
     server_key: &str,
@@ -1025,7 +1132,10 @@ pub async fn verify_brc29_payment_source_with_memory_limit<
     .await?
     {
         Ok(verified) => Ok(verified),
-        Err(word) => Err(accept_verdict(word).expect_err("refusal never carries Verified")),
+        Err(word) => {
+            note_not_judged(&word, sender_identity_key);
+            Err(accept_verdict(word).expect_err("refusal never carries Verified"))
+        }
     }
 }
 
@@ -1830,6 +1940,96 @@ mod tests {
             );
             assert!(!text.contains("retry the same payment"), "{text}");
         }
+    }
+
+    fn memory_decline(resource: &str, input: Option<u32>) -> PaymentVerifyError {
+        accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::MemoryNotJudged {
+                offset: 42,
+                txid: "ab".repeat(32),
+                input,
+                resource: resource.into(),
+                budget: 1_000_000,
+                attempted: 1_000_002,
+            },
+        })
+        .unwrap_err()
+    }
+
+    /// A script past the host's memory bound: 422 `ERR_PAYMENT_MEMORY`, the
+    /// body's six fields, a description with the way out and none of a bad
+    /// transaction's words; never 5xx, never served.
+    #[test]
+    fn test_a_memory_decline_is_422_not_judged_with_its_body() {
+        for resource in ["Stack", "AltStack", "ElementSize"] {
+            let error = memory_decline(resource, Some(1));
+            assert!(error.is_memory_decline() && !error.is_server_side());
+            assert_eq!(error.response_class(), (422, "ERR_PAYMENT_MEMORY"));
+            let body = error.memory_decline_body().unwrap();
+            let description = body["description"].as_str().unwrap().to_string();
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "code": "ERR_PAYMENT_MEMORY",
+                    "description": description,
+                    "resource": resource,
+                    "budget": 1_000_000,
+                    "txid": "ab".repeat(32),
+                    "input": 1,
+                })
+            );
+            for words in [
+                "host's memory bound",
+                "not a rule of the chain",
+                "no verdict on the payment",
+                "pay with coins whose ancestry is proven, or present this payment again once transaction",
+            ] {
+                assert!(description.contains(words), "{words}: {description}");
+            }
+            let lower = format!("{description} {error}").to_lowercase();
+            for word in [
+                "invalid",
+                "bad",
+                "malformed",
+                "rejected",
+                "err_payment_invalid",
+            ] {
+                assert!(!lower.contains(word), "{word}: {lower}");
+            }
+        }
+        // Every other refusal keeps no body and its answer.
+        let refused = accept_verdict(PaymentVerdict::Unverifiable {
+            reason: UnverifiableReason::SpendRefused {
+                offset: 42,
+                txid: "ab".into(),
+                input: Some(3),
+                why: "Script(\"false\")".into(),
+            },
+        })
+        .unwrap_err();
+        assert!(!refused.is_memory_decline());
+        assert_eq!(refused.memory_decline_body(), None);
+        assert_eq!(refused.response_class(), (400, "ERR_PAYMENT_INVALID"));
+    }
+
+    /// The count: one line a decline, built here alone.
+    #[test]
+    fn test_the_not_judged_line_names_code_resource_txid_input_and_payer() {
+        let PaymentVerifyError::Unverifiable { reason } = memory_decline("AltStack", Some(1))
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            not_judged_line(&reason, "02abc").unwrap(),
+            format!(
+                "payment.not_judged code=ERR_PAYMENT_MEMORY resource=AltStack txid={} input=1 payer=02abc",
+                "ab".repeat(32)
+            )
+        );
+        assert_eq!(
+            not_judged_line(&UnverifiableReason::NoProof { txid: "ab".into() }, "02abc"),
+            None
+        );
     }
 
     /// The one visible match, as a table: every core word lands on its 0.3

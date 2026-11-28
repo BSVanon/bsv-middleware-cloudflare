@@ -847,20 +847,57 @@ fn assert_memory_decline(word: &PaymentVerdict) {
         matches!(
             word,
             PaymentVerdict::Unverifiable {
-                reason: bsv_middleware_core::UnverifiableReason::SpendRefused {
+                reason: bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
                     input: Some(0),
+                    budget: 1_000_000,
+                    attempted: 1_000_002,
                     ..
                 }
             }
         ),
         "{word:?}"
     );
+    assert!(word.is_memory_decline(), "{word:?}");
     assert!(!word.is_server_side_unverifiable(), "{word:?}");
     let reason = word.to_string();
     assert!(
-        reason.contains("script declined under a memory resource bound")
-            && reason.contains("limit: 1000000"),
+        reason.contains("not judged") && reason.contains("a budget of 1000000"),
         "{reason}"
+    );
+}
+
+/// The typed reason of a memory decline: the transaction whose script was
+/// running and its input, from the payer's bytes; the resource; the budget
+/// in force; and the way out in its text.
+fn assert_not_judged(word: &PaymentVerdict, txid: &str, resource: &str, budget: u64, attempted: u64) {
+    let PaymentVerdict::Unverifiable {
+        reason:
+            bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
+                txid: t,
+                input,
+                resource: r,
+                budget: b,
+                attempted: a,
+                ..
+            },
+    } = word
+    else {
+        panic!("{resource}: {word:?}");
+    };
+    assert_eq!(
+        (t.as_str(), *input, r.as_str(), *b, *a),
+        (txid, Some(1), resource, budget, attempted),
+        "{resource}"
+    );
+    assert!(word.is_memory_decline() && word.is_refused(), "{resource}");
+    assert!(!word.is_server_side_unverifiable(), "{resource}");
+    let text = word.to_string();
+    assert!(
+        text.contains("host's memory bound")
+            && text.contains("not a rule of the chain")
+            && text.contains("pay with coins whose ancestry is proven")
+            && text.contains(&format!("once transaction {txid} has its proof")),
+        "{text}"
     );
 }
 
@@ -925,8 +962,15 @@ async fn a_budget_the_host_names_larger_admits_the_same_spend() {
         .unwrap()
         .unwrap_err();
     assert!(
-        word.to_string()
-            .contains("script declined under a memory resource bound"),
+        matches!(
+            word,
+            PaymentVerdict::Unverifiable {
+                reason: bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
+                    budget: 1_000_001,
+                    ..
+                }
+            }
+        ),
         "{word}"
     );
 }
@@ -946,5 +990,206 @@ async fn vectors_keep_their_words_under_the_named_memory_budget() {
             };
             assert_eq!(word, s(&case["expected"], "word"), "{}", s(case, "name"));
         }
+    }
+}
+
+/// The locks of the three memory resources, each past the default budget by
+/// a byte or two, and of a script that judges false. `Stack`: one element of
+/// 500,001 bytes and its copy (1,000,002 on the main stack). `AltStack`: two
+/// such elements moved to the alt stack (1,000,002 there, the main stack
+/// never above 500,001). `ElementSize`: one element of 1,000,001 bytes,
+/// declined before it is built. `false`: `OP_0`, a script that runs and
+/// judges false.
+fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
+    let mut lock = Script::new();
+    let attempted = match resource {
+        "Stack" => {
+            lock.write_opcode(0x00)
+                .write_number(500_001)
+                .write_opcode(0x80)
+                .write_opcode(0x76)
+                .write_opcode(0x6d);
+            1_000_002
+        }
+        "AltStack" => {
+            for _ in 0..2 {
+                lock.write_opcode(0x00)
+                    .write_number(500_001)
+                    .write_opcode(0x80)
+                    .write_opcode(0x6b);
+            }
+            1_000_002
+        }
+        "ElementSize" => {
+            lock.write_opcode(0x00)
+                .write_number(1_000_001)
+                .write_opcode(0x80)
+                .write_opcode(0x75);
+            1_000_001
+        }
+        "false" => {
+            lock.write_opcode(0x00);
+            return (lock.to_binary(), 0);
+        }
+        other => panic!("{other}"),
+    };
+    lock.write_opcode(0x51);
+    (lock.to_binary(), attempted)
+}
+
+/// A payment whose unproven transaction `T` spends two outputs of a proven
+/// parent: input 0 an `OP_1` lock, input 1 `lock`. With `ancestor`, `T` is
+/// an unproven ancestor and the subject spends its output 0; without, `T` is
+/// the subject. Returns the payment and `T`'s txid in display hex, hashed
+/// here from the payer's bytes.
+fn declining(lock: Vec<u8>, ancestor: bool) -> (Payment, String) {
+    const REQUIRED: u64 = 1000;
+    let (server_key, sender, prefix, suffix, derived) = derivation();
+    let parent = serialize(
+        2,
+        &[TxInput {
+            txid: [0xaa; 32],
+            output_index: 0,
+            script: vec![],
+            sequence: u32::MAX,
+        }],
+        &[vec![]],
+        &[
+            TxOutput {
+                satoshis: REQUIRED + 100,
+                script: vec![0x51],
+            },
+            TxOutput {
+                satoshis: REQUIRED + 100,
+                script: lock,
+            },
+        ],
+        0,
+    );
+    let root = sha256d(&parent);
+    let spend = |vout| TxInput {
+        txid: root,
+        output_index: vout,
+        script: vec![],
+        sequence: u32::MAX,
+    };
+    let t_out = if ancestor {
+        TxOutput {
+            satoshis: REQUIRED + 50,
+            script: vec![0x51],
+        }
+    } else {
+        TxOutput {
+            satoshis: REQUIRED,
+            script: derived.clone(),
+        }
+    };
+    let t = serialize(2, &[spend(0), spend(1)], &[vec![], vec![]], &[t_out], 0);
+    let t_id = sha256d(&t);
+    let mut unproven = vec![t];
+    if ancestor {
+        unproven.push(serialize(
+            2,
+            &[TxInput {
+                txid: t_id,
+                output_index: 0,
+                script: vec![],
+                sequence: u32::MAX,
+            }],
+            &[vec![]],
+            &[TxOutput {
+                satoshis: REQUIRED,
+                script: derived,
+            }],
+            0,
+        ));
+    }
+    let (mut shown, mut t_shown) = (root, t_id);
+    shown.reverse();
+    t_shown.reverse();
+    (
+        Payment {
+            server_key,
+            sender,
+            prefix,
+            suffix,
+            beef: beef(&parent, &unproven, 800_000, &root),
+            output_index: 0,
+            required: REQUIRED,
+            roots: HashMap::from([(800_000, to_hex(&shown))]),
+        },
+        to_hex(&t_shown),
+    )
+}
+
+/// The three memory resources, each as the subject and as an ancestor.
+fn memory_declines() -> Vec<(String, Payment, String, u64)> {
+    let mut cases = Vec::new();
+    for resource in ["Stack", "AltStack", "ElementSize"] {
+        for ancestor in [false, true] {
+            let (lock, attempted) = memory_lock(resource);
+            let (p, txid) = declining(lock, ancestor);
+            cases.push((resource.to_string(), p, txid, attempted));
+        }
+    }
+    cases
+}
+
+#[tokio::test]
+async fn each_memory_resource_is_not_judged_and_names_its_transaction_at_every_door() {
+    for (resource, p, txid, attempted) in memory_declines() {
+        let service = LookupFn(|height| {
+            let answer = p.roots.get(&height).cloned().map(MerkleRoot::new);
+            async move { Ok(answer) }
+        });
+        let words = [
+            run(&p, None).await.unwrap().unwrap_err(),
+            run(&p, Some(u64::MAX)).await.unwrap().unwrap_err(),
+            run_with_memory(&p, None).await.unwrap().unwrap_err(),
+            bsv_middleware_core::verify_brc29_payment(
+                &p.server_key,
+                &p.sender,
+                &p.prefix,
+                &p.suffix,
+                &p.beef,
+                p.output_index,
+                p.required,
+                Some(&service),
+                None,
+            )
+            .await
+            .unwrap(),
+        ];
+        for word in &words {
+            assert_not_judged(word, &txid, &resource, 1_000_000, attempted);
+        }
+        // The budget in force is the one the host names.
+        let word = run_with_memory(&p, Some(999_999)).await.unwrap().unwrap_err();
+        assert_not_judged(&word, &txid, &resource, 999_999, attempted);
+        // A budget that admits it runs the same spend to its proof.
+        assert!(run_with_memory(&p, Some(1_000_002)).await.unwrap().is_ok(), "{resource}");
+    }
+}
+
+#[tokio::test]
+async fn a_script_that_judges_false_stays_spend_refused() {
+    for ancestor in [false, true] {
+        let (lock, _) = memory_lock("false");
+        let (p, txid) = declining(lock, ancestor);
+        let word = run(&p, None).await.unwrap().unwrap_err();
+        assert!(!word.is_memory_decline(), "{word:?}");
+        assert!(
+            matches!(
+                &word,
+                PaymentVerdict::Unverifiable {
+                    reason: bsv_middleware_core::UnverifiableReason::SpendRefused {
+                        txid: t,
+                        input: Some(1),
+                        ..
+                    }
+                } if *t == txid
+            ),
+            "{word:?}"
+        );
     }
 }

@@ -34,7 +34,9 @@
 //!    value), the Atomic subject the tip of its ancestry; else
 //!    `Unverifiable` at the soonest fault in stream order
 //!    ([`InvalidBeef`](UnverifiableReason::InvalidBeef),
-//!    [`SpendRefused`](UnverifiableReason::SpendRefused));
+//!    [`SpendRefused`](UnverifiableReason::SpendRefused), or
+//!    [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged) for a script
+//!    that passed the host's memory bound: not judged);
 //! 2. the subject (the Atomic BEEF's named transaction, else the last raw
 //!    transaction) has output `output_index`, else `Unverifiable`
 //!    ([`OutputMissing`](UnverifiableReason::OutputMissing)); the output's
@@ -227,8 +229,11 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 /// stack, so no ordinary payment is near it. bsv-rs's own default,
 /// 32,000,000 bytes, is above what an isolate can afford, so this door never
 /// leaves the budget to it. An input whose stack would pass the budget is
-/// declined as a spend refused under a memory resource bound (the payer's
-/// refusal), never a verdict on the script.
+/// not judged: [`UnverifiableReason::MemoryNotJudged`], naming the
+/// transaction and input whose script passed it and this budget. The bound
+/// is this host's, not a rule of the chain, and the answer is no verdict on
+/// the script or the payment; the reference verifier runs under no such
+/// ceiling and names no budget here.
 ///
 /// Every verifying function of this crate applies it; a host that needs
 /// another figure names it with
@@ -273,8 +278,11 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
 /// given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
 /// own 32,000,000-byte default. A decline under the budget is
 /// [`Unverifiable`](PaymentVerdict::Unverifiable) with
-/// [`SpendRefused`](UnverifiableReason::SpendRefused), its `why` naming a
-/// memory resource bound: the payer's refusal.
+/// [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged)
+/// ([`PaymentVerdict::is_memory_decline`]): not judged at this host's bound,
+/// with the transaction, the input, the resource and the budget; a refusal,
+/// never served, never server-side. A decline under the work bound stays
+/// [`SpendRefused`](UnverifiableReason::SpendRefused).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_brc29_payment_stream_with_memory_limit<
     S: AsyncByteSource,
@@ -571,6 +579,24 @@ impl<'p> Tap<'p> {
                     kind: format!("{kind:?}"),
                     reason: describe_refusal(&Refusal { offset, reason }),
                 }))
+            }
+            Verdict::SpendRefused {
+                offset,
+                txid,
+                input,
+                why: SpendRefusal::Resource(limit),
+            } if limit.resource != bsv_sdk::script::ScriptResource::Work => {
+                // A memory bound of this host, not a rule of the chain: the
+                // script was not judged. The txid and input are the reader's,
+                // from the payer's own bytes.
+                return Err(unverifiable(UnverifiableReason::MemoryNotJudged {
+                    offset,
+                    txid: display_hex(&txid),
+                    input,
+                    resource: format!("{:?}", limit.resource),
+                    budget: limit.limit,
+                    attempted: limit.attempted,
+                }));
             }
             Verdict::SpendRefused {
                 offset,
@@ -887,21 +913,49 @@ mod tests {
                 .unwrap();
             let reason = reason_of(&verdict);
             assert!(!reason.is_server_side());
-            assert!(matches!(
-                reason,
-                UnverifiableReason::SpendRefused {
-                    offset: 42,
-                    input: Some(3),
-                    ..
-                }
-            ));
             let text = reason.to_string();
-            assert!(
-                text.contains("input 3") && text.contains("script declined under a"),
-                "{text}"
-            );
+            assert!(text.contains("input 3"), "{text}");
             assert!(text.contains(&format!("{resource:?}")), "{text}");
             assert!(!text.contains("invalid"), "{text}");
+            if resource == ScriptResource::Work {
+                assert!(!verdict.is_memory_decline());
+                assert!(matches!(
+                    reason,
+                    UnverifiableReason::SpendRefused {
+                        offset: 42,
+                        input: Some(3),
+                        ..
+                    }
+                ));
+                assert!(text.contains("script declined under a work"), "{text}");
+                continue;
+            }
+            assert!(verdict.is_memory_decline() && reason.is_memory_decline());
+            assert_eq!(
+                reason,
+                &UnverifiableReason::MemoryNotJudged {
+                    offset: 42,
+                    txid: "07".repeat(32),
+                    input: Some(3),
+                    resource: format!("{resource:?}"),
+                    budget: 10,
+                    attempted: 11,
+                }
+            );
+            let txid = "07".repeat(32);
+            for word in [
+                "not judged",
+                "host's memory bound",
+                "not a rule of the chain",
+                "ancestry is proven",
+                "has its proof",
+                txid.as_str(),
+            ] {
+                assert!(text.contains(word), "{word}: {text}");
+            }
+            for word in ["invalid", "bad", "malformed", "rejected"] {
+                assert!(!text.to_lowercase().contains(word), "{word}: {text}");
+            }
         }
     }
 

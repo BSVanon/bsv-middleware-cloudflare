@@ -52,10 +52,13 @@ async fn run(
         if let Err(word) = answer {
             let error = bsv_middleware_cloudflare::accept_verdict(word.clone()).unwrap_err();
             assert_eq!(error.is_server_side(), word.is_server_side_unverifiable());
+            assert_eq!(error.is_memory_decline(), word.is_memory_decline());
             assert_eq!(
                 error.response_class().0,
                 if word.is_server_side_unverifiable() {
                     503
+                } else if word.is_memory_decline() {
+                    422
                 } else {
                     400
                 }
@@ -871,7 +874,7 @@ async fn adapter_doors(
 }
 
 #[tokio::test]
-async fn a_spend_past_the_default_memory_budget_is_the_payers_400_at_every_adapter_door() {
+async fn a_spend_past_the_default_memory_budget_is_not_judged_422_at_every_adapter_door() {
     assert_eq!(
         bsv_middleware_cloudflare::DEFAULT_STACK_MEMORY_LIMIT,
         1_000_000
@@ -883,8 +886,10 @@ async fn a_spend_past_the_default_memory_budget_is_the_payers_400_at_every_adapt
             matches!(
                 error,
                 bsv_middleware_cloudflare::PaymentVerifyError::Unverifiable {
-                    reason: bsv_middleware_core::UnverifiableReason::SpendRefused {
+                    reason: bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
                         input: Some(0),
+                        budget: 1_000_000,
+                        attempted: 1_000_002,
                         ..
                     }
                 }
@@ -892,28 +897,105 @@ async fn a_spend_past_the_default_memory_budget_is_the_payers_400_at_every_adapt
             "{door}: {error:?}"
         );
         assert!(!error.is_server_side(), "{door}");
-        assert_eq!(error.response_class(), (400, "ERR_PAYMENT_INVALID"), "{door}");
-        let text = error.to_string();
-        assert!(
-            text.contains("script declined under a memory resource bound")
-                && text.contains("limit: 1000000"),
-            "{door}: {text}"
-        );
+        assert_eq!(error.response_class(), (422, "ERR_PAYMENT_MEMORY"), "{door}");
     }
-    let text = bsv_middleware_cloudflare::verify_brc29_payment(
-        &p.server_key,
-        &p.sender,
-        &p.prefix,
-        &p.suffix,
-        &p.beef,
-        p.output_index,
-        p.required,
-        HEADERS,
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    println!("MEMORY DECLINE (400 ERR_PAYMENT_INVALID): {text}");
+}
+
+/// The 422 answer of one door for one memory decline: the typed reason with
+/// the transaction and input, and the body's six fields.
+fn assert_not_judged_422(
+    door: &str,
+    error: &bsv_middleware_cloudflare::PaymentVerifyError,
+    txid: &str,
+    resource: &str,
+    attempted: u64,
+) {
+    let bsv_middleware_cloudflare::PaymentVerifyError::Unverifiable {
+        reason:
+            bsv_middleware_core::UnverifiableReason::MemoryNotJudged {
+                txid: t,
+                input,
+                resource: r,
+                budget,
+                attempted: a,
+                ..
+            },
+    } = error
+    else {
+        panic!("{door} {resource}: {error:?}");
+    };
+    assert_eq!(
+        (t.as_str(), *input, r.as_str(), *budget, *a),
+        (txid, Some(1), resource, 1_000_000, attempted),
+        "{door} {resource}"
+    );
+    assert!(error.is_memory_decline() && !error.is_server_side(), "{door}");
+    assert_eq!(error.response_class(), (422, "ERR_PAYMENT_MEMORY"), "{door}");
+    let body = error.memory_decline_body().expect(door);
+    assert_eq!(body["code"], "ERR_PAYMENT_MEMORY", "{door}");
+    assert_eq!(body["resource"], resource, "{door}");
+    assert_eq!(body["budget"], 1_000_000, "{door}");
+    assert_eq!(body["txid"], txid, "{door}");
+    assert_eq!(body["input"], 1, "{door}");
+    assert_eq!(body.as_object().unwrap().len(), 6, "{door}: {body}");
+    let description = body["description"].as_str().unwrap();
+    assert!(
+        description.contains("host's memory bound")
+            && description.contains("not a rule of the chain")
+            && description.contains("no verdict on the payment")
+            && description.contains(&format!(
+                "pay with coins whose ancestry is proven, or present this payment again once transaction {txid} has its proof"
+            )),
+        "{door}: {description}"
+    );
+    let lower = description.to_lowercase();
+    for word in ["invalid", "bad", "malformed", "rejected"] {
+        assert!(!lower.contains(word), "{door} {word}: {description}");
+    }
+}
+
+#[tokio::test]
+async fn each_memory_resource_is_not_judged_422_with_its_body_at_every_adapter_door() {
+    let mut shown = false;
+    for (resource, p, txid, attempted) in memory_declines() {
+        let doors = adapter_doors(&p).await;
+        assert_eq!(doors.len(), 9);
+        for (door, answer) in doors {
+            let error = answer.expect_err(door);
+            assert_not_judged_422(door, &error, &txid, &resource, attempted);
+            if !shown {
+                println!("ERR_PAYMENT_MEMORY body: {}", error.memory_decline_body().unwrap());
+                shown = true;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_script_that_judges_false_is_still_the_payers_400_at_every_adapter_door() {
+    for ancestor in [false, true] {
+        let (lock, _) = memory_lock("false");
+        let (p, txid) = declining(lock, ancestor);
+        for (door, answer) in adapter_doors(&p).await {
+            let error = answer.expect_err(door);
+            assert!(
+                matches!(
+                    &error,
+                    bsv_middleware_cloudflare::PaymentVerifyError::Unverifiable {
+                        reason: bsv_middleware_core::UnverifiableReason::SpendRefused {
+                            txid: t,
+                            input: Some(1),
+                            ..
+                        }
+                    } if *t == txid
+                ),
+                "{door}: {error:?}"
+            );
+            assert!(!error.is_memory_decline(), "{door}");
+            assert_eq!(error.memory_decline_body(), None, "{door}");
+            assert_eq!(error.response_class(), (400, "ERR_PAYMENT_INVALID"), "{door}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -964,12 +1046,7 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
     }
     for (door, answer) in adapter_doors(&p).await {
         let error = answer.expect_err(door);
-        assert!(
-            error
-                .to_string()
-                .contains("script declined under a memory resource bound"),
-            "{door}: {error:?}"
-        );
+        assert!(error.is_memory_decline(), "{door}: {error:?}");
     }
     // At the quote, through the lookup the adapter's slice doors share with the
     // core: Verified under a larger budget.
@@ -1019,4 +1096,146 @@ async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door()
         .unwrap(),
         p.required
     );
+}
+
+/// The locks of the three memory resources, each past the default budget by
+/// a byte or two, and of a script that judges false. `Stack`: one element of
+/// 500,001 bytes and its copy (1,000,002 on the main stack). `AltStack`: two
+/// such elements moved to the alt stack (1,000,002 there, the main stack
+/// never above 500,001). `ElementSize`: one element of 1,000,001 bytes,
+/// declined before it is built. `false`: `OP_0`, a script that runs and
+/// judges false.
+fn memory_lock(resource: &str) -> (Vec<u8>, u64) {
+    let mut lock = Script::new();
+    let attempted = match resource {
+        "Stack" => {
+            lock.write_opcode(0x00)
+                .write_number(500_001)
+                .write_opcode(0x80)
+                .write_opcode(0x76)
+                .write_opcode(0x6d);
+            1_000_002
+        }
+        "AltStack" => {
+            for _ in 0..2 {
+                lock.write_opcode(0x00)
+                    .write_number(500_001)
+                    .write_opcode(0x80)
+                    .write_opcode(0x6b);
+            }
+            1_000_002
+        }
+        "ElementSize" => {
+            lock.write_opcode(0x00)
+                .write_number(1_000_001)
+                .write_opcode(0x80)
+                .write_opcode(0x75);
+            1_000_001
+        }
+        "false" => {
+            lock.write_opcode(0x00);
+            return (lock.to_binary(), 0);
+        }
+        other => panic!("{other}"),
+    };
+    lock.write_opcode(0x51);
+    (lock.to_binary(), attempted)
+}
+
+/// A payment whose unproven transaction `T` spends two outputs of a proven
+/// parent: input 0 an `OP_1` lock, input 1 `lock`. With `ancestor`, `T` is
+/// an unproven ancestor and the subject spends its output 0; without, `T` is
+/// the subject. Returns the payment and `T`'s txid in display hex, hashed
+/// here from the payer's bytes.
+fn declining(lock: Vec<u8>, ancestor: bool) -> (Payment, String) {
+    const REQUIRED: u64 = 1000;
+    let (server_key, sender, prefix, suffix, derived) = derivation();
+    let parent = serialize(
+        2,
+        &[TxInput {
+            txid: [0xaa; 32],
+            output_index: 0,
+            script: vec![],
+            sequence: u32::MAX,
+        }],
+        &[vec![]],
+        &[
+            TxOutput {
+                satoshis: REQUIRED + 100,
+                script: vec![0x51],
+            },
+            TxOutput {
+                satoshis: REQUIRED + 100,
+                script: lock,
+            },
+        ],
+        0,
+    );
+    let root = sha256d(&parent);
+    let spend = |vout| TxInput {
+        txid: root,
+        output_index: vout,
+        script: vec![],
+        sequence: u32::MAX,
+    };
+    let t_out = if ancestor {
+        TxOutput {
+            satoshis: REQUIRED + 50,
+            script: vec![0x51],
+        }
+    } else {
+        TxOutput {
+            satoshis: REQUIRED,
+            script: derived.clone(),
+        }
+    };
+    let t = serialize(2, &[spend(0), spend(1)], &[vec![], vec![]], &[t_out], 0);
+    let t_id = sha256d(&t);
+    let mut unproven = vec![t];
+    if ancestor {
+        unproven.push(serialize(
+            2,
+            &[TxInput {
+                txid: t_id,
+                output_index: 0,
+                script: vec![],
+                sequence: u32::MAX,
+            }],
+            &[vec![]],
+            &[TxOutput {
+                satoshis: REQUIRED,
+                script: derived,
+            }],
+            0,
+        ));
+    }
+    let (mut shown, mut t_shown) = (root, t_id);
+    shown.reverse();
+    t_shown.reverse();
+    (
+        Payment {
+            server_key,
+            sender,
+            prefix,
+            suffix,
+            beef: beef(&parent, &unproven, 800_000, &root),
+            output_index: 0,
+            required: REQUIRED,
+            roots: HashMap::from([(800_000, to_hex(&shown))]),
+        },
+        to_hex(&t_shown),
+    )
+}
+
+/// The three memory resources, each as the subject and as an ancestor.
+fn memory_declines() -> Vec<(String, Payment, String, u64)> {
+    let mut cases = Vec::new();
+    for resource in ["Stack", "AltStack", "ElementSize"] {
+        for ancestor in [false, true] {
+            let (lock, attempted) = memory_lock(resource);
+            let (p, txid) = declining(lock, ancestor);
+            cases.push((resource.to_string(), p, txid, attempted));
+        }
+    }
+    cases
 }

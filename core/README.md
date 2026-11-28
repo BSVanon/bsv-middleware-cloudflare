@@ -11,12 +11,31 @@ bsv-middleware-core = "0.4.5"
 ```
 
 The SDK floor is bsv-rs 0.8.14 (caret, since core 0.4.5); core 0.4.0 provides a source API and an optional work limit.
-A script declining under a work or memory bound is payer-side `Unverifiable` with
+A script declining under a work bound is payer-side `Unverifiable` with
 `SpendRefused`, naming the decline and input (400 `ERR_PAYMENT_INVALID` in the adapter).
 The crates set no work bound themselves; every script is held to
 `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000) bytes of stack memory per stack unless the
 host names another figure; bsv-rs advisory GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB
-isolate is 8,000,000. The SDK's `MerklePath` refuses a lone hashed leaf at a nonzero offset; the
+isolate is 8,000,000.
+
+A script that passes that budget is **not judged**: the budget is the host's memory
+bound, not a rule of the chain, and the answer is no verdict on the payment. It is
+`Unverifiable` with `UnverifiableReason::MemoryNotJudged { offset, txid, input,
+resource, budget, attempted }`: the unproven transaction whose script was running
+and its input (from the payer's own bytes), the resource (`Stack`, `AltStack`,
+`ElementSize`) and the budget in force; `PaymentVerdict::is_memory_decline()` names
+it. Its text gives the way out: pay with coins whose ancestry is proven, or present
+this payment again once that transaction has its proof. The adapter answers it 422
+`ERR_PAYMENT_MEMORY`. The reference verifier runs under no such ceiling and names no
+budget here. A host on the core counts these declines from the typed reason:
+
+```rust,ignore
+if let PaymentVerdict::Unverifiable { reason: UnverifiableReason::MemoryNotJudged { txid, input, resource, .. } } = &verdict {
+    log::warn!("payment.not_judged code=ERR_PAYMENT_MEMORY resource={resource} txid={txid} input={input:?} payer={sender_identity_key}");
+}
+```
+
+The SDK's `MerklePath` refuses a lone hashed leaf at a nonzero offset; the
 payment refusal is payer-side and names the offset.
 LOW's tower, the relay's door, Zanaadu's door and wallet-infra should follow
 [the re-pin migration](CHANGELOG.md).

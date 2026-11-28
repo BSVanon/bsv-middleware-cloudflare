@@ -57,8 +57,22 @@ GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of 
 and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
 needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit`
 or `verify_brc29_payment_source_with_memory_limit`.
-A local evaluator decline names the resource and input as payer-side `Unverifiable` (`SpendRefused`),
-400 `ERR_PAYMENT_INVALID` in the adapter. A lone hashed leaf at a nonzero offset is refused by the
+A script that passes the memory budget is **not judged**: the budget is this host's memory bound, not a rule of the
+chain, and the answer is no verdict on the payment. The core's reason is `UnverifiableReason::MemoryNotJudged` (the
+unproven transaction whose script was running and its input, from the payer's own bytes; the resource, `Stack`,
+`AltStack` or `ElementSize`; the budget in force), and every adapter door answers it 422 `ERR_PAYMENT_MEMORY`
+(`PaymentVerifyError::is_memory_decline()`), with the JSON body of `PaymentVerifyError::memory_decline_body()`:
+
+```json
+{"code":"ERR_PAYMENT_MEMORY","description":"not judged: the script of unproven transaction <txid> input 1 passed this host's memory bound (Stack: 1000002 bytes against a budget of 1000000), a bound of this host and not a rule of the chain, so this is no verdict on the payment; pay with coins whose ancestry is proven, or present this payment again once transaction <txid> has its proof","resource":"Stack","budget":1000000,"txid":"<txid>","input":1}
+```
+
+The way out for the payer: pay with coins whose ancestry is proven, or present the same payment again once that
+transaction has its proof. It is never a 5xx and never served. Each door logs one line per such decline, for a host
+to count them: `payment.not_judged code=ERR_PAYMENT_MEMORY resource=<resource> txid=<txid> input=<input>
+payer=<the sender's public identity key>`. The reference verifier runs under no such ceiling and names no budget here.
+A decline under a work limit names the resource and input as payer-side `Unverifiable` (`SpendRefused`),
+400 `ERR_PAYMENT_INVALID` in the adapter, as a script that judges false is. A lone hashed leaf at a nonzero offset is refused by the
 SDK's `MerklePath`, with a payer-side refusal naming the offset. See [the migration](CHANGELOG.md).
 
 ## Sources, multipart payments and work budgets
@@ -293,7 +307,8 @@ is the one predicate the table needs.
 | `NoHeaderService` | 500 | `ERR_SERVER_MISCONFIGURED` | fix the deployment |
 | `KeyDerivation` (the server's key) | 500 | the host's own | fix the deployment |
 | `Unverifiable { reason }`, `is_server_side()` (`HeaderLookupFailed`) | 503 | `ERR_HEADER_SERVICE_UNAVAILABLE` | kept: retry the SAME payment once the service answers |
-| `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused` including work or memory declines naming the input, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`) | 400 | `ERR_PAYMENT_INVALID` | kept: send another payment |
+| `Unverifiable { reason }`, `is_memory_decline()` (`MemoryNotJudged`: a script past this host's memory bound, not judged) | 422 | `ERR_PAYMENT_MEMORY`, body `memory_decline_body()` | kept: pay with coins whose ancestry is proven, or present it again once that transaction has its proof |
+| `Unverifiable { reason }`, the payer's (`InvalidBeef`, `SpendRefused` including work declines naming the input, `NoProof`, `OutputMissing`, `NoTransaction`, `MalformedTransaction`, the sender's `KeyDerivation`) | 400 | `ERR_PAYMENT_INVALID` | kept: send another payment |
 | `Underpaid`, `WrongScript`, `RootMismatch` | 400 | `ERR_PAYMENT_INVALID` | kept |
 | `Ok(satoshis)` | serve | | |
 
