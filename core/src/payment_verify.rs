@@ -316,11 +316,13 @@ pub async fn verify_brc29_payment_stream_with_memory_limit<
 
     // 1 + 2. One pass over the bytes: the reader's validity (scripts run,
     //        every root granted for now) and the tap's output check.
+    let memory_limit = memory_limit.unwrap_or(DEFAULT_STACK_MEMORY_LIMIT);
     let mut tap = Tap::new(&expected, output_index, required_satoshis);
+    tap.memory_budget = memory_limit as u64;
     let context = MiningContext(std::sync::Mutex::new(None));
     let mut reader = AsyncStreamVerifier::new(None);
     reader.set_work_limit(work_limit);
-    reader.set_memory_limit(Some(memory_limit.unwrap_or(DEFAULT_STACK_MEMORY_LIMIT)));
+    reader.set_memory_limit(Some(memory_limit));
     let verdict = reader
         .run(
             &mut TeeSource {
@@ -448,6 +450,9 @@ struct Tap<'p> {
     beyond_headers: Option<Refusal>,
     needs_context: bool,
     coinbases: std::collections::HashSet<Hash32>,
+    /// The per-stack memory budget in force at this door, in bytes: the
+    /// figure a memory decline names as its `budget`.
+    memory_budget: u64,
 }
 
 impl<'p> Tap<'p> {
@@ -464,6 +469,7 @@ impl<'p> Tap<'p> {
             beyond_headers: None,
             needs_context: false,
             coinbases: std::collections::HashSet::new(),
+            memory_budget: DEFAULT_STACK_MEMORY_LIMIT as u64,
         }
     }
 
@@ -548,6 +554,7 @@ impl<'p> Tap<'p> {
             subject,
             unanchored,
             beyond_headers,
+            memory_budget,
             ..
         } = self;
         let unverifiable = |reason| PaymentVerdict::Unverifiable { reason };
@@ -589,13 +596,14 @@ impl<'p> Tap<'p> {
             } if limit.resource != bsv_sdk::script::ScriptResource::Work => {
                 // A memory bound of this host, not a rule of the chain: the
                 // script was not judged. The txid and input are the reader's,
-                // from the payer's own bytes.
+                // from the payer's own bytes; the budget is the one in force
+                // at this door, whatever figure the limit reports.
                 return Err(unverifiable(UnverifiableReason::MemoryNotJudged {
                     offset,
                     txid: display_hex(&txid),
                     input,
                     resource: format!("{:?}", limit.resource),
-                    budget: limit.limit,
+                    budget: memory_budget,
                     attempted: limit.attempted,
                 }));
             }
@@ -903,7 +911,9 @@ mod tests {
                 attempted: 11,
                 work_spent: (resource == ScriptResource::Work).then_some(10),
             };
-            let verdict = Tap::new("", 0, 0)
+            let mut tap = Tap::new("", 0, 0);
+            tap.memory_budget = 10;
+            let verdict = tap
                 .settle(Verdict::SpendRefused {
                     offset: 42,
                     txid: [7; 32],
@@ -952,6 +962,56 @@ mod tests {
             );
             for word in ["invalid", "bad", "malformed", "rejected"] {
                 assert!(!text.to_lowercase().contains(word), "{word}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_memory_decline_names_the_budget_in_force_whatever_the_limit_reports() {
+        use bsv_sdk::script::{ScriptResource, ScriptResourceLimit};
+        let txid = "07".repeat(32);
+        for budget in [DEFAULT_STACK_MEMORY_LIMIT as u64, 8_000_000] {
+            for resource in [
+                ScriptResource::Stack,
+                ScriptResource::AltStack,
+                ScriptResource::ElementSize,
+            ] {
+                for reported in [budget, 4_096] {
+                    let mut tap = Tap::new("", 0, 0);
+                    tap.memory_budget = budget;
+                    let verdict = tap
+                        .settle(Verdict::SpendRefused {
+                            offset: 42,
+                            txid: [7; 32],
+                            input: Some(1),
+                            why: SpendRefusal::Resource(ScriptResourceLimit {
+                                resource,
+                                limit: reported,
+                                attempted: reported + 1,
+                                work_spent: None,
+                            }),
+                        })
+                        .err()
+                        .unwrap();
+                    let reason = reason_of(&verdict);
+                    assert_eq!(
+                        reason,
+                        &UnverifiableReason::MemoryNotJudged {
+                            offset: 42,
+                            txid: txid.clone(),
+                            input: Some(1),
+                            resource: format!("{resource:?}"),
+                            budget,
+                            attempted: reported + 1,
+                        }
+                    );
+                    assert_eq!(
+                        reason.to_string(),
+                        format!(
+                            "Not judged: this host declined memory for the script of input 1 of transaction {txid}, an unproven transaction in this payment's BEEF (the payment itself or one of its ancestors). This host's memory bound is {budget} bytes per stack: a bound of this host, not a rule of the chain, and no verdict on the payment. Present this payment again once transaction {txid} has its proof, or pay with other coins."
+                        )
+                    );
+                }
             }
         }
     }

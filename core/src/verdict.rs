@@ -24,7 +24,7 @@
 //! the host declined memory for a script while it ran (a bound of the host,
 //! not a rule of the chain). It names the unproven transaction (the payment
 //! itself or one of its ancestors) and the input whose script it was, and
-//! the budget in force; a host asks [`PaymentVerdict::is_memory_decline`]
+//! the budget in force at the door; a host asks [`PaymentVerdict::is_memory_decline`]
 //! and answers it as "not judged", never as a payment to discard.
 
 use std::fmt;
@@ -151,7 +151,9 @@ pub enum UnverifiableReason {
         /// The resource of the decline, as bsv-rs names it: `Stack`,
         /// `AltStack` or `ElementSize`.
         resource: String,
-        /// The budget in force, in bytes.
+        /// The budget in force at the door, in bytes: the figure the host
+        /// named, else [`DEFAULT_STACK_MEMORY_LIMIT`](crate::DEFAULT_STACK_MEMORY_LIMIT),
+        /// whatever figure the interpreter's limit reports.
         budget: u64,
         /// The bytes the refused step would have needed.
         attempted: u64,

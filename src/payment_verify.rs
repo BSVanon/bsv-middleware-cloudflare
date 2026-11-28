@@ -294,7 +294,7 @@ impl PaymentVerifyError {
 
     /// The JSON body of the 422 [`ERR_PAYMENT_MEMORY`] answer, for a memory
     /// decline alone (`None` for every other error): `code`, `description`,
-    /// `resource`, `budget` (the budget in force at this door, bytes),
+    /// `resource`, `budget` (the budget in force at the door, bytes),
     /// `txid` (the unproven transaction whose script was running: the
     /// payment itself or one of its ancestors) and `input` (its input).
     ///

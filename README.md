@@ -60,7 +60,7 @@ or `verify_brc29_payment_source_with_memory_limit`.
 A script this host declines memory for under the budget is **not judged**: the budget is this host's memory bound, not
 a rule of the chain, and the answer is no verdict on the payment. The core's reason is `UnverifiableReason::MemoryNotJudged`
 (the unproven transaction whose script was running, which is the payment itself or one of its ancestors, and its input,
-from the payer's own bytes; the resource, `Stack`, `AltStack` or `ElementSize`; the budget in force). bsv-rs runs the
+from the payer's own bytes; the resource, `Stack`, `AltStack` or `ElementSize`; the budget in force at the door). bsv-rs runs the
 scripts of a transaction only when it carries no merkle path of its own, so a transaction with its proof is never named.
 `response_class()` answers it 422 `ERR_PAYMENT_MEMORY` (`PaymentVerifyError::is_memory_decline()`), with the JSON body of
 `PaymentVerifyError::memory_decline_body()`:

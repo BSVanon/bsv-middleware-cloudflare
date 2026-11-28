@@ -25,7 +25,7 @@ verdict on the payment. It is `Unverifiable` with
 attempted }`: the unproven transaction whose script was running, which is the
 payment itself or one of its ancestors (bsv-rs runs the scripts of a transaction
 only when it carries no merkle path of its own), and its input (from the payer's own
-bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the budget in force;
+bytes), the resource (`Stack`, `AltStack`, `ElementSize`) and the budget in force at the door;
 `PaymentVerdict::is_memory_decline()` names it. Its text (`reason.to_string()`) is
 the description to give the payer, one sentence with the two ways out, the free one
 first:
