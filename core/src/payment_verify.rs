@@ -268,9 +268,8 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
 /// the host, for a host whose memory ceiling is not a Workers isolate's
 /// 128 MB: `Some(n)` holds every script to `n` bytes per stack (a sixteenth
 /// of the host's ceiling is the advisory's figure; `n` is passed to bsv-rs
-/// as given); `None` is no local budget and means
-/// [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's own 32,000,000-byte
-/// default. A decline under the budget is
+/// as given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
+/// own 32,000,000-byte default. A decline under the budget is
 /// [`Unverifiable`](PaymentVerdict::Unverifiable) with
 /// [`SpendRefused`](UnverifiableReason::SpendRefused), its `why` naming a
 /// memory resource bound: the payer's refusal.

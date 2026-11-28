@@ -956,9 +956,9 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
 
 /// [`verify_brc29_payment_budgeted`] with the per-stack memory budget named
 /// by the host, for a host whose memory ceiling is not a Workers isolate's
-/// 128 MB: `Some(n)` holds every script to `n` bytes per stack; `None` is
-/// no local budget and means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
-/// own 32,000,000-byte default. A spend declined under the budget is
+/// 128 MB: `Some(n)` holds every script to `n` bytes per stack; `None`
+/// means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's own 32,000,000-byte
+/// default. A spend declined under the budget is
 /// [`PaymentVerifyError::Unverifiable`] with
 /// [`UnverifiableReason::SpendRefused`] (400 `ERR_PAYMENT_INVALID`, the
 /// payer's), as a work-limit decline is.

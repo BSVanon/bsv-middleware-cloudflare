@@ -13,8 +13,10 @@ bsv-middleware-core = "0.4.5"
 The SDK floor is bsv-rs 0.8.14 (caret, since core 0.4.5); core 0.4.0 provides a source API and an optional work limit.
 A script declining under a work or memory bound is payer-side `Unverifiable` with
 `SpendRefused`, naming the decline and input (400 `ERR_PAYMENT_INVALID` in the adapter).
-The crates set no bound themselves. The SDK's `MerklePath` refuses a lone hashed leaf
-at a nonzero offset; the payment refusal is payer-side and names the offset.
+The crates set no work bound themselves; every script is held to
+`DEFAULT_STACK_MEMORY_LIMIT` bytes of stack memory unless the host names another
+figure. The SDK's `MerklePath` refuses a lone hashed leaf at a nonzero offset; the
+payment refusal is payer-side and names the offset.
 LOW's tower, the relay's door, Zanaadu's door and wallet-infra should follow
 [the re-pin migration](CHANGELOG.md).
 
