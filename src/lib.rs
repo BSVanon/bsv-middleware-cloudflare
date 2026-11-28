@@ -152,6 +152,15 @@ mod api_surface_tests;
 /// module, so an adopter can reach the words and the traits without a second
 /// dependency line (`bsv_middleware_cloudflare::core::PaymentVerdict`).
 pub use bsv_middleware_core as core;
+/// The auth layer's bounds on request bodies: the figures a host names to
+/// the `process_auth*_with_body_bounds` entry points ([`BodyBounds`]), the
+/// defaults the entry points without the suffix apply, the refusal and its
+/// three codes.
+pub use bsv_middleware_core::body_bound::{
+    BodyBounds, BodyRefusal, DEFAULT_BODY_DEADLINE, DEFAULT_MAX_HELD_BODY_BYTES,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, ERR_AUTH_BODIES_FULL, ERR_AUTH_BODY_TIMEOUT,
+    ERR_AUTH_BODY_TOO_LARGE,
+};
 pub use bsv_middleware_core::{
     payment_subject_txid, HeaderService, PaymentFault, PaymentPrefixStore, PaymentVerdict,
     PrefixClaim, UnverifiableReason, VerifiedPayment,
@@ -161,10 +170,12 @@ pub use env::payment_work_limit;
 pub use error::{AuthCloudflareError, Result};
 pub use middleware::auth::{
     add_cors_headers, add_lane_cors_headers, mint_attested_lane, process_auth, process_auth_do,
-    process_auth_lane, process_auth_lane_with_storage, process_auth_with_storage,
-    request_presents_lane, seal_lane_response, seal_lane_response_text, sign_json_response,
-    sign_response, AuthMiddlewareOptions, AuthResult, AuthSession, LaneAuth, LaneAuthResult,
-    SessionLaneOptions,
+    process_auth_do_with_body_bounds, process_auth_lane, process_auth_lane_with_body_bounds,
+    process_auth_lane_with_storage, process_auth_lane_with_storage_with_body_bounds,
+    process_auth_with_body_bounds, process_auth_with_storage,
+    process_auth_with_storage_with_body_bounds, request_presents_lane, seal_lane_response,
+    seal_lane_response_text, sign_json_response, sign_response, AuthMiddlewareOptions, AuthResult,
+    AuthSession, LaneAuth, LaneAuthResult, SessionLaneOptions,
 };
 #[allow(deprecated)]
 pub use middleware::multipart::{

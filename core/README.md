@@ -7,7 +7,7 @@ rules to its runtime; `bsv-middleware-cloudflare` 0.7.0 is the Cloudflare Worker
 ## Install
 
 ```toml
-bsv-middleware-core = "0.4.6"
+bsv-middleware-core = "0.4.7"
 ```
 
 The SDK floor is bsv-rs 0.8.14 (caret, since core 0.4.5); core 0.4.0 provides a source API and an optional work limit.
@@ -110,6 +110,63 @@ The SDK's `MerklePath` refuses a lone hashed leaf at a nonzero offset; the
 payment refusal is payer-side and names the offset.
 LOW's tower, the relay's door, Zanaadu's door and wallet-infra should follow
 [the re-pin migration](CHANGELOG.md).
+
+### A request's body: the auth layer's bounds
+
+`body_bound` holds the rules a host's auth layer applies to a request's body before it authenticates the caller. The
+figures are the host's, held in one `BodyBounds` value (`Default` is the three defaults; `BodyBounds::new`,
+`with_max_request_body_bytes`, `with_max_held_body_bytes`, `with_body_deadline`):
+
+- `DEFAULT_MAX_REQUEST_BODY_BYTES`, 8,388,608 (8 MiB, the reference auth middleware's figure): the most of one
+  request's body the layer reads.
+- `DEFAULT_MAX_HELD_BODY_BYTES`, 33,554,432 (32 MiB, four bodies at the bound): the most the layer holds at once in
+  one isolate, each body charged as it arrives. The total bounds the bodies this layer is holding while their callers
+  are not yet authenticated; it does not bound the bodies that authenticated requests' handlers are still holding,
+  because a body is given back to the count when it is handed to the host, and a host bounds those by its own work.
+  The total is one figure for the isolate and does not tell a known caller from an unknown one: the layer holds no
+  session in the isolate, and telling them apart would cost a storage round trip before every read.
+- `DEFAULT_BODY_DEADLINE`, 30 seconds (the reference auth middleware's figure): the longest the whole read of one body
+  runs.
+
+`BoundedBody::admit(&ledger, declared, budget, total)` comes first, before any byte is read: a declared length
+(`declared_length(content_length)`, decimal digits only) over `budget` is `BodyRefusal::TooLarge { size: Some(..) }`.
+Admission charges nothing to the isolate's `BodyLedger` and reserves nothing. `push(chunk)` then charges the chunk to
+the `BodyLedger` under `total` before it keeps it (a chunk that would pass the total is not kept:
+`BodyRefusal::BodiesFull`), keeps at most `budget` + 1 bytes in a buffer that grows with what has arrived, and is
+`TooLarge { size: None }` once it holds one byte past `budget`; after either refusal the host pulls no further chunk.
+`into_vec()` hands the bytes over and gives the charge back; dropping the value gives it back on every other path. The
+host times the read against `body_deadline` and answers a body that has not ended in time with
+`BodyRefusal::TimedOut { held, waited_ms, deadline_ms }`.
+
+`BodyRefusal::status()` is 413 (`ERR_AUTH_BODY_TOO_LARGE`), 503 (`ERR_AUTH_BODIES_FULL`, with
+`retry_after_seconds()`, 2) or 408 (`ERR_AUTH_BODY_TIMEOUT`); `to_json()` is the answer's body (`code`,
+`description`, and for a 413 `budget` and `size` where a length was declared); `log_line()` is the one
+`auth.body_refused` line. The descriptions:
+
+- "This request's body is {size} bytes, and this host reads at most {budget} bytes of a request: a bound of this host."
+- "This request's body is more than {budget} bytes, the most this host reads of a request: a bound of this host."
+- "This host is holding as many request bodies as it reads at once; send the request again shortly: a bound of this
+  host, not a fault of the request."
+- "This request's body did not arrive within {seconds} seconds, the longest this host waits for one: a bound of this
+  host."
+
+The Workers adapter applies them at its three reads (a general message, the handshake, the session lane). The
+defaults apply by themselves; to name its own figures a host calls the `_with_body_bounds` twin of its entry point:
+
+```rust,ignore
+let bounds = BodyBounds::default()
+    .with_max_request_body_bytes(12 * 1024 * 1024)
+    .with_max_held_body_bytes(48 * 1024 * 1024)
+    .with_body_deadline(std::time::Duration::from_secs(20));
+let auth = process_auth_with_body_bounds(req, &env, &auth_options, bounds).await?;
+```
+
+The reference auth middleware (bsv-blockchain/ts-stack 57c5f13) names 8 MiB for one request (`src/index.ts:52`), a
+64 MiB total that each chunk is counted against as it arrives, answered 503 (`src/rawRequestBody.ts:19`, `:88-90`),
+and a 30-second read answered 408 (`src/index.ts:2213`, `src/rawRequestBody.ts:101`). The bound on one request, the
+deadline and the counting as a body arrives match the reference's. The total differs in figure, because a Worker's
+isolate is memory-limited and serves several requests at once, and matches in the 503. The adapter's README lists
+the other differences.
 
 ## Sources, multipart payments and work budgets
 
@@ -232,7 +289,7 @@ waiting. The kit can show that a store races; it cannot show that a store never 
 and runs it in its own tests:
 
 ```rust,ignore
-// [dev-dependencies] bsv-middleware-core = { version = "0.4.6", features = ["conformance"] }
+// [dev-dependencies] bsv-middleware-core = { version = "0.4.7", features = ["conformance"] }
 let fail = |on: bool| store.fail(on); // the store's fault switch, if it has one
 conformance::prefix_store(&store, "run-1").fault(&fail).run().await.unwrap();
 ```

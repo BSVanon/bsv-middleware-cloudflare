@@ -8,10 +8,12 @@ pub mod session_lane;
 mod session_lane_tests;
 
 pub use auth::{
-    add_lane_cors_headers, process_auth, process_auth_do, process_auth_lane,
-    process_auth_lane_with_storage, request_presents_lane, seal_lane_response, sign_json_response,
-    sign_response, AuthMiddlewareOptions, AuthResult, AuthSession, LaneAuth, LaneAuthResult,
-    SessionLaneOptions,
+    add_lane_cors_headers, process_auth, process_auth_do, process_auth_do_with_body_bounds,
+    process_auth_lane, process_auth_lane_with_body_bounds, process_auth_lane_with_storage,
+    process_auth_lane_with_storage_with_body_bounds, process_auth_with_body_bounds,
+    process_auth_with_storage_with_body_bounds, request_presents_lane, seal_lane_response,
+    sign_json_response, sign_response, AuthMiddlewareOptions, AuthResult, AuthSession, LaneAuth,
+    LaneAuthResult, SessionLaneOptions,
 };
 #[allow(deprecated)]
 pub use multipart::prepare_multipart_payment;
