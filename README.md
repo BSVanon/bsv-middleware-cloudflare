@@ -46,12 +46,12 @@ Error codes, HTTP statuses, and all `x-bsv-auth-*` / `x-bsv-payment-*` header na
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.7.8"
+bsv-middleware-cloudflare = "0.7.9"
 # Runtime-free hosts:
-bsv-middleware-core = "0.4.7"
+bsv-middleware-core = "0.4.8"
 ```
 
-Both crates require bsv-rs 0.8.14 or later in 0.8.x (caret). Work limits are optional, default `None`. Every script a
+Both crates require bsv-rs 0.8.15 or later in 0.8.x (caret). Work limits are optional, default `None`. Every script a
 payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
 GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
 and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
@@ -516,7 +516,7 @@ and a write at one edge reaches the others after about 60 seconds.
 A DO auth backend does not change the payment backend; select D1 separately.
 
 ```toml
-bsv-middleware-cloudflare = { version = "0.7.8", features = ["d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.7.9", features = ["d1-claims"] }
 ```
 
 ## Session storage backends

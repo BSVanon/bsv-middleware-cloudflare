@@ -3,6 +3,14 @@
 All notable changes to `bsv-middleware-cloudflare`. Versions below 1.0 may change public API between minor versions;
 patch versions are additive unless a line below says otherwise.
 
+## Core 0.4.8 and adapter 0.7.9 - 2026-11-28
+
+- Both SDK floors move from `bsv-rs = "0.8.14"` to `bsv-rs = "0.8.15"` (caret, so a later 0.8 patch resolves), feature lists and Rust 1.88 unchanged; the adapter depends on core `0.4.8`. A requirement of `"0.8.15"` admits no bsv-rs below it, so a host's lock holds 0.8.15 or later.
+- bsv-rs 0.8.15 is the patched version named by six published bsv-rs advisories: GHSA-f2rq-878r-pgxv, GHSA-jx5m-j63r-7fgw, GHSA-pfv3-7r7f-mhgh, GHSA-jjhc-7hvh-c3hm, GHSA-mp9c-g2q9-q3qw and GHSA-jgrp-wvcx-vxf3.
+- The change is the two manifests, the test Worker's lock (`tests/workerd/Cargo.lock`), version lines in the documents and one sentence of documentation (below); no code changes in either crate. The 22 vectors are unchanged.
+- The payment figure (614,400 bytes) was read again at this pin and stays as it is. The sentence on it in the READMEs and the doc comments now reads: "The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it."
+- Migration: a lock move to adapter 0.7.9 / core 0.4.8 and bsv-rs 0.8.15 (an exact pin on bsv-rs moves by hand). No call shape moves.
+
 ## Core 0.4.7 and adapter 0.7.8 - 2026-11-28
 
 - The auth layer bounds a request's body before it authenticates the caller, at its three reads: a general message (`process_auth*`), the handshake (`/.well-known/auth`) and the session lane (`process_auth_lane*`). One bounded reader runs at each, in this order, before any session is looked up or written and before any signature is verified: a declared `Content-Length` over `max_request_body_bytes` is refused with nothing read, the declared length's only use (it charges nothing and reserves nothing); then the body is read from the request's stream as it arrives, each chunk charged to the total (below) before it is kept, into one buffer that grows with what has arrived and never has room for more than `max_request_body_bytes` + 1 bytes, and refused once it holds one byte past the figure, with no further chunk pulled. Both refusals are 413 `ERR_AUTH_BODY_TOO_LARGE`. That buffer is the `body` the host receives.
