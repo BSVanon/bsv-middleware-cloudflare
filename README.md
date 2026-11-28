@@ -52,8 +52,10 @@ bsv-middleware-core = "0.4.5"
 ```
 
 Both crates require bsv-rs 0.8.14 or later in 0.8.x (caret). Work limits are optional, default `None`. Every script a
-payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (8,000,000 bytes, a sixteenth of a
-128 MB isolate); a host under another memory ceiling names its own with `verify_brc29_payment_budgeted_with_memory_limit`
+payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
+GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
+and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
+needs another figure names it with `verify_brc29_payment_budgeted_with_memory_limit`
 or `verify_brc29_payment_source_with_memory_limit`.
 A local evaluator decline names the resource and input as payer-side `Unverifiable` (`SpendRefused`),
 400 `ERR_PAYMENT_INVALID` in the adapter. A lone hashed leaf at a nonzero offset is refused by the

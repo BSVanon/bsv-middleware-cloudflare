@@ -216,22 +216,24 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 }
 
 /// The per-stack memory budget, in bytes, every script this door runs is held
-/// to unless the host names another: 8,000,000 bytes, a sixteenth of a
-/// 128 MB Workers isolate.
+/// to unless the host names another: 1,000,000 bytes.
 ///
-/// A script's heaviest arithmetic step momentarily holds about 13 times the
-/// bytes on its stack; at a sixteenth of the isolate's memory ceiling that
-/// transient stays near 0.8 of the ceiling (bsv-rs advisory
-/// GHSA-7vx5-cf5p-5c48, which names 8,000,000 bytes for a 128 MB isolate).
-/// bsv-rs's own default, 32,000,000 bytes, is above what an isolate can
-/// afford, so this door never leaves the budget to it. An input whose stack
-/// would pass the budget is declined as a spend refused under a memory
-/// resource bound (the payer's refusal), never a verdict on the script.
+/// bsv-rs advisory GHSA-7vx5-cf5p-5c48 asks a host for a budget at or below a
+/// sixteenth of its memory ceiling (8,000,000 bytes for a 128 MB Workers
+/// isolate), because a script's heaviest arithmetic step momentarily holds
+/// about 13 times the bytes on its stack. A Worker holds the request and its
+/// own state beside the verifier, so this door names a figure well under that
+/// ceiling. An ordinary payment's scripts hold well under a kilobyte of
+/// stack, so no ordinary payment is near it. bsv-rs's own default,
+/// 32,000,000 bytes, is above what an isolate can afford, so this door never
+/// leaves the budget to it. An input whose stack would pass the budget is
+/// declined as a spend refused under a memory resource bound (the payer's
+/// refusal), never a verdict on the script.
 ///
-/// Every verifying function of this crate applies it; a host under another
-/// ceiling names its own with [`verify_brc29_payment_stream_with_memory_limit`].
-/// An honest payment's stacks are a small fraction of it.
-pub const DEFAULT_STACK_MEMORY_LIMIT: usize = 8_000_000;
+/// Every verifying function of this crate applies it; a host that needs
+/// another figure names it with
+/// [`verify_brc29_payment_stream_with_memory_limit`].
+pub const DEFAULT_STACK_MEMORY_LIMIT: usize = 1_000_000;
 
 /// Verify a source with an optional local work bound per unproven input.
 /// Source failures are host faults. Missing mining context is server-side,
@@ -265,10 +267,10 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
 }
 
 /// [`verify_brc29_payment_stream`] with the per-stack memory budget named by
-/// the host, for a host whose memory ceiling is not a Workers isolate's
-/// 128 MB: `Some(n)` holds every script to `n` bytes per stack (a sixteenth
-/// of the host's ceiling is the advisory's figure; `n` is passed to bsv-rs
-/// as given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
+/// the host, for a host that needs another figure: `Some(n)` holds every
+/// script to `n` bytes per stack (the advisory asks for a figure at or below
+/// a sixteenth of the host's memory ceiling; `n` is passed to bsv-rs as
+/// given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
 /// own 32,000,000-byte default. A decline under the budget is
 /// [`Unverifiable`](PaymentVerdict::Unverifiable) with
 /// [`SpendRefused`](UnverifiableReason::SpendRefused), its `why` naming a

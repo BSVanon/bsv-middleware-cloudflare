@@ -131,9 +131,11 @@ use bsv_middleware_core::{
 use serde::Deserialize;
 
 /// The per-stack memory budget every verifying function of this adapter
-/// holds a payment's scripts to unless the host names another: 8,000,000
-/// bytes, a sixteenth of a 128 MB Workers isolate (bsv-rs advisory
-/// GHSA-7vx5-cf5p-5c48). The core's constant, re-exported.
+/// holds a payment's scripts to unless the host names another: 1,000,000
+/// bytes, well under the 8,000,000 that bsv-rs advisory GHSA-7vx5-cf5p-5c48
+/// names as the ceiling for a 128 MB Workers isolate (a sixteenth of its
+/// memory), since a Worker holds the request and its own state beside the
+/// verifier. The core's constant, re-exported.
 pub use bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT;
 
 /// Placeholder header-service base URL: **never a working default.**
@@ -955,8 +957,7 @@ pub async fn verify_brc29_payment_source<S: bsv_middleware_core::AsyncByteSource
 }
 
 /// [`verify_brc29_payment_budgeted`] with the per-stack memory budget named
-/// by the host, for a host whose memory ceiling is not a Workers isolate's
-/// 128 MB: `Some(n)` holds every script to `n` bytes per stack; `None`
+/// by the host, for a host that needs another figure: `Some(n)` holds every script to `n` bytes per stack; `None`
 /// means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's own 32,000,000-byte
 /// default. A spend declined under the budget is
 /// [`PaymentVerifyError::Unverifiable`] with

@@ -816,8 +816,8 @@ fn duplicating(element: u32) -> Payment {
     }
 }
 
-/// Peak `2 * 4_000_001 = 8_000_002` bytes: past the default by two.
-const OVER_THE_DEFAULT: u32 = 4_000_001;
+/// Peak `2 * 500_001 = 1_000_002` bytes: past the default by two.
+const OVER_THE_DEFAULT: u32 = 500_001;
 
 async fn run_with_memory(
     p: &Payment,
@@ -859,14 +859,14 @@ fn assert_memory_decline(word: &PaymentVerdict) {
     let reason = word.to_string();
     assert!(
         reason.contains("script declined under a memory resource bound")
-            && reason.contains("limit: 8000000"),
+            && reason.contains("limit: 1000000"),
         "{reason}"
     );
 }
 
 #[test]
-fn the_default_stack_memory_limit_is_a_sixteenth_of_an_isolate() {
-    assert_eq!(bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT, 8_000_000);
+fn the_default_stack_memory_limit_is_one_million_bytes() {
+    assert_eq!(bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT, 1_000_000);
 }
 
 #[tokio::test]
@@ -895,7 +895,8 @@ async fn a_spend_past_the_default_memory_budget_is_declined_by_every_door() {
         .await
         .unwrap(),
     );
-    // The new door with no local budget is the default, not bsv-rs's 32 MB.
+    // The new door given `None` holds every script to the default, not to
+    // bsv-rs's 32,000,000.
     assert_memory_decline(&run_with_memory(&p, None).await.unwrap().unwrap_err());
     assert_memory_decline(
         &run_with_memory(&p, Some(bsv_middleware_core::DEFAULT_STACK_MEMORY_LIMIT))
@@ -907,19 +908,19 @@ async fn a_spend_past_the_default_memory_budget_is_declined_by_every_door() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies() {
-    // Peak 8,000,000 bytes: at the budget, not past it.
-    let p = duplicating(4_000_000);
+    // Peak 1,000,000 bytes: at the budget, not past it.
+    let p = duplicating(500_000);
     assert!(verifies(&p, None).await);
 }
 
 #[tokio::test]
 async fn a_budget_the_host_names_larger_admits_the_same_spend() {
     let p = duplicating(OVER_THE_DEFAULT);
-    for limit in [8_000_002, 16_000_000, 32_000_000] {
+    for limit in [1_000_002, 8_000_000, 32_000_000] {
         let verified = run_with_memory(&p, Some(limit)).await.unwrap().unwrap();
         assert_eq!(verified.satoshis, p.required);
     }
-    let word = run_with_memory(&p, Some(8_000_001))
+    let word = run_with_memory(&p, Some(1_000_001))
         .await
         .unwrap()
         .unwrap_err();
@@ -938,7 +939,7 @@ async fn vectors_keep_their_words_under_the_named_memory_budget() {
             continue;
         }
         let p = vector_payment(case);
-        for limit in [None, Some(1_000_000), Some(32_000_000)] {
+        for limit in [None, Some(8_000_000), Some(32_000_000)] {
             let word = match run_with_memory(&p, limit).await.unwrap() {
                 Ok(_) => "Verified",
                 Err(ref word) => word.word(),

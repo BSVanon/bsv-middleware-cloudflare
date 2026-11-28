@@ -763,8 +763,8 @@ fn duplicating(element: u32) -> Payment {
     }
 }
 
-/// Peak `2 * 4_000_001 = 8_000_002` bytes: past the default by two.
-const OVER_THE_DEFAULT: u32 = 4_000_001;
+/// Peak `2 * 500_001 = 1_000_002` bytes: past the default by two.
+const OVER_THE_DEFAULT: u32 = 500_001;
 
 
 const HEADERS: Option<&str> = Some("https://headers.example.com");
@@ -874,7 +874,7 @@ async fn adapter_doors(
 async fn a_spend_past_the_default_memory_budget_is_the_payers_400_at_every_adapter_door() {
     assert_eq!(
         bsv_middleware_cloudflare::DEFAULT_STACK_MEMORY_LIMIT,
-        8_000_000
+        1_000_000
     );
     let p = duplicating(OVER_THE_DEFAULT);
     for (door, answer) in adapter_doors(&p).await {
@@ -896,7 +896,7 @@ async fn a_spend_past_the_default_memory_budget_is_the_payers_400_at_every_adapt
         let text = error.to_string();
         assert!(
             text.contains("script declined under a memory resource bound")
-                && text.contains("limit: 8000000"),
+                && text.contains("limit: 1000000"),
             "{door}: {text}"
         );
     }
@@ -924,7 +924,7 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
     // asked; a spend the budget declines is answered at the decline.
     let mut p = duplicating(OVER_THE_DEFAULT);
     p.required += 1;
-    for limit in [8_000_002, 16_000_000] {
+    for limit in [1_000_002, 8_000_000] {
         let error = bsv_middleware_cloudflare::verify_brc29_payment_budgeted_with_memory_limit(
             &p.server_key,
             &p.sender,
@@ -988,7 +988,7 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
         p.required,
         Some(&service),
         None,
-        Some(16_000_000),
+        Some(8_000_000),
     )
     .await
     .unwrap()
@@ -998,7 +998,8 @@ async fn a_budget_the_host_names_larger_runs_the_same_spend_to_its_output() {
 
 #[tokio::test]
 async fn a_spend_at_the_default_memory_budget_verifies_through_the_lookup_door() {
-    let p = duplicating(4_000_000);
+    // Peak 1,000,000 bytes: at the budget, not past it.
+    let p = duplicating(500_000);
     let lookup = |height: u32| {
         let answer = p.roots.get(&height).cloned().ok_or_else(|| "none".to_string());
         async move { answer }
