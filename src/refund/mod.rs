@@ -19,6 +19,13 @@
 
 pub use bsv_middleware_core::refund::signer;
 
+mod payment;
+pub use payment::{
+    issue_refund_from_payment, largest_full_refund, payment_refund_fee, refund_status,
+    PaymentOutpoint, PaymentRefundError, RefundStatus, REFUND_FEE_RATE_SATS_PER_KB,
+    REFUND_UNLOCK_BYTES,
+};
+
 use crate::client::WorkerStorageClient;
 use bsv_middleware_core::refund::refund_locking_script;
 use bsv_sdk::auth::utils::create_nonce;

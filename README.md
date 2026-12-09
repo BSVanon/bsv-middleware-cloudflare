@@ -46,7 +46,7 @@ Error codes, HTTP statuses, and all `x-bsv-auth-*` / `x-bsv-payment-*` header na
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.7.9"
+bsv-middleware-cloudflare = "0.7.10"
 # Runtime-free hosts:
 bsv-middleware-core = "0.4.8"
 ```
@@ -334,7 +334,7 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 
 | Feature | Default | Pulls in |
 |---|---|---|
-| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds |
+| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.7.10) |
 | `d1-claims` | off | `worker/d1` - enables exact payment-prefix bindings and idempotency claims on D1 |
 
 ## Parity with Express middleware
@@ -516,7 +516,7 @@ and a write at one edge reaches the others after about 60 seconds.
 A DO auth backend does not change the payment backend; select D1 separately.
 
 ```toml
-bsv-middleware-cloudflare = { version = "0.7.9", features = ["d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.7.10", features = ["d1-claims"] }
 ```
 
 ## Session storage backends
