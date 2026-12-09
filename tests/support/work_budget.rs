@@ -58,7 +58,9 @@ async fn run(
                 error.response_class().0,
                 if word.is_server_side_unverifiable() {
                     503
-                } else if word.is_memory_decline() {
+                } else if word.is_memory_decline()
+                    || matches!(word, PaymentVerdict::Unverifiable { reason } if reason.is_work_decline())
+                {
                     422
                 } else if word.is_size_decline() {
                     413
@@ -401,6 +403,11 @@ async fn honest_p2pkh_verifies_at_490_and_declines_at_489() {
     let refused = run(&p, Some(489)).await.unwrap().unwrap_err();
     assert!(!refused.is_server_side_unverifiable());
     assert!(refused.to_string().contains("work resource bound"));
+    // The work bound is the host's: not judged, never the payer's refusal.
+    assert!(
+        matches!(&refused, PaymentVerdict::Unverifiable { reason } if reason.is_work_decline()),
+        "{refused:?}"
+    );
 }
 
 /// [`run`] at a door that names the most it reads of a payment.
@@ -453,7 +460,7 @@ async fn hostile_body_declines_at_one_million() {
         assert!(!word.is_server_side_unverifiable());
         let reason = word.to_string();
         assert!(
-            reason.contains("work resource bound") && reason.contains("work_spent: Some(4)"),
+            reason.contains("work resource bound") && reason.contains("work_done: 4"),
             "{reason}"
         );
     }
@@ -526,13 +533,9 @@ async fn refusal(
 #[tokio::test]
 async fn mining_refusals_reach_the_correct_class() {
     use bsv_middleware_core::ChainTip;
-    let tip = Some(ChainTip {
-        height: 800_050,
-        median_time_past: 1_700_000_000,
-        genesis_height: 620_538,
-        csv_height: 419_328,
-        next_block_time: None,
-    });
+    let tip = Some(ChainTip::new(800_050, 1_700_000_000)
+        .with_genesis_height(620_538)
+        .with_csv_height(419_328));
     let mut p = honest(1, 1);
     let derived = derivation().4;
     let ordinary = TxInput {

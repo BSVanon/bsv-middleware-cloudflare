@@ -6,7 +6,7 @@ use bsv_middleware_core::{
     expected_locking_script, payment_subject_txid, verify_payment_output, PaymentVerdict,
     UnverifiableReason,
 };
-use bsv_sdk::transaction::Transaction;
+use bsv_sdk::transaction::{Beef, Transaction};
 
 /// Who pays whom, at which output, for how much.
 pub struct Terms<'a> {
@@ -42,11 +42,11 @@ fn verdict_of(terms: &Terms, read: Result<Transaction, bsv_sdk::Error>) -> Payme
             }
         }
     };
-    let Some(output) = tx.outputs.get(terms.output_index) else {
+    let Some(output) = tx.outputs().get(terms.output_index) else {
         return PaymentVerdict::Unverifiable {
             reason: UnverifiableReason::OutputMissing {
                 output_index: u32::try_from(terms.output_index).unwrap_or(u32::MAX),
-                output_count: tx.outputs.len(),
+                output_count: tx.outputs().len(),
             },
         };
     };
@@ -79,6 +79,15 @@ pub struct Tally {
     /// The reference read stops at bsv-rs's link bound; the crate reads the
     /// subject.
     pub link_bound_only: usize,
+    /// The bytes carry no Atomic prefix and an unproven entry spends the
+    /// transaction written last (the reference read's subject): the crate
+    /// answers the door's own word, `SubjectNotLast`.
+    pub subject_not_last: usize,
+    /// The bytes carry no Atomic prefix and the txid of the transaction
+    /// written last (the reference read's subject) is written more than
+    /// once: the reader cannot tell whether an entry spends it, and the
+    /// crate answers the door's own word, `SubjectNotDetermined`.
+    pub subject_not_determined: usize,
 }
 
 impl Tally {
@@ -88,11 +97,17 @@ impl Tally {
         self.read_not_paying += other.read_not_paying;
         self.both_refused += other.both_refused;
         self.link_bound_only += other.link_bound_only;
+        self.subject_not_last += other.subject_not_last;
+        self.subject_not_determined += other.subject_not_determined;
     }
 }
 
 /// Compare the two reads on one body. Wherever the reference read reads a
-/// subject, the crate reads the same txid and the same verdict; where it
+/// subject, the crate reads the same txid and the same verdict, or, with no
+/// Atomic prefix and the reference's subject spent by an unproven entry,
+/// answers the door's own `SubjectNotLast` naming both, or, with no Atomic
+/// prefix and the reference's subject's txid written more than once, the
+/// door's own `SubjectNotDetermined` naming it; where it
 /// stops at bsv-rs's link bound, the crate reads the subject the bytes name;
 /// wherever else it refuses, the crate refuses with the same reason.
 pub fn compare(label: &str, terms: &Terms, bytes: &[u8]) -> Tally {
@@ -112,6 +127,59 @@ pub fn compare(label: &str, terms: &Terms, bytes: &[u8]) -> Tally {
         ..Tally::default()
     };
     match linked_subject(bytes) {
+        Ok(linked) if matches!(txid, Err(UnverifiableReason::SubjectNotLast { .. })) => {
+            let Err(reason @ UnverifiableReason::SubjectNotLast { last, spent_by }) = &txid else {
+                unreachable!()
+            };
+            assert_eq!(*last, linked.id(), "{label}: the transaction written last");
+            let beef = Beef::from_binary(bytes).expect("the reference read parsed it");
+            assert!(beef.atomic_txid.is_none(), "{label}: no Atomic prefix");
+            let last_id = bsv_sdk::Txid::from_hex(last).expect("display hex");
+            let spent_by_id = bsv_sdk::Txid::from_hex(spent_by).expect("display hex");
+            let spends = beef.txs().iter().any(|entry| {
+                entry.txid() == spent_by_id
+                    && entry.bump_index().is_none()
+                    && entry.tx().is_some_and(|tx| {
+                        tx.inputs()
+                            .iter()
+                            .any(|input| input.source_txid == Some(last_id))
+                    })
+            });
+            assert!(spends, "{label}: {spent_by} spends {last}");
+            assert_eq!(
+                verdict,
+                PaymentVerdict::Unverifiable {
+                    reason: reason.clone()
+                },
+                "{label}: verdict"
+            );
+            tally.subject_not_last = 1;
+        }
+        Ok(linked) if matches!(txid, Err(UnverifiableReason::SubjectNotDetermined { .. })) => {
+            let Err(refusal @ UnverifiableReason::SubjectNotDetermined { last, reason }) = &txid
+            else {
+                unreachable!()
+            };
+            assert_eq!(*last, linked.id(), "{label}: the transaction written last");
+            assert_eq!(reason, "RepeatedLastEntry", "{label}: why");
+            let beef = Beef::from_binary(bytes).expect("the reference read parsed it");
+            assert!(beef.atomic_txid.is_none(), "{label}: no Atomic prefix");
+            let last_id = bsv_sdk::Txid::from_hex(last).expect("display hex");
+            let copies = beef
+                .txs()
+                .iter()
+                .filter(|entry| entry.txid() == last_id)
+                .count();
+            assert!(copies >= 2, "{label}: {last} is written more than once");
+            assert_eq!(
+                verdict,
+                PaymentVerdict::Unverifiable {
+                    reason: refusal.clone()
+                },
+                "{label}: verdict"
+            );
+            tally.subject_not_determined = 1;
+        }
         Ok(linked) => {
             assert_eq!(txid.as_deref(), Ok(linked.id().as_str()), "{label}: txid");
             let reference = linked_verdict(terms, bytes);

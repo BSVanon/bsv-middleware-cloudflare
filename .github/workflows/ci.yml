@@ -5,7 +5,9 @@ name: ci
 # (the Workers adapter). The job ids below are the status-check contexts
 # branch protection on main requires (eight: test, fmt, clippy, wasm32,
 # vectors, package, deny, secrets); renaming a job removes its context and blocks every PR until the
-# protection is updated. Modelled on Calhooon/bsv-middleware-rs's ci.yml.
+# protection is updated. The job `reference-client` (the reference's own
+# client against the doors, in workerd) is a ninth context, not yet among
+# the required ones. Modelled on Calhooon/bsv-middleware-rs's ci.yml.
 on:
   pull_request:
     branches: [main]
@@ -166,6 +168,54 @@ jobs:
 
       - name: Run the adapter's payment tests
         run: cargo test -p bsv-middleware-cloudflare --lib 'payment'
+
+  # The reference's own client against this repository's doors, in workerd:
+  # `AuthFetch` of @bsv/sdk 4.2.0 (the version of bsv-blockchain/ts-stack
+  # 57c5f130) drives the door test Worker (tests/workerd/door: the auth door
+  # and the stock payment door, and a stub wallet storage server) through the
+  # handshake, the 402, paid requests by header and by multipart, and the
+  # refusals, each held to the reference's status and code, and counts the
+  # client's payments. Local to the runner: Miniflare, no port, no deploy.
+  reference-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/worker-build
+            ~/.cargo/bin/worker-codegen
+            tests/workerd/door/target
+          key: ubuntu-reference-client-${{ hashFiles('Cargo.toml', 'core/Cargo.toml', 'tests/workerd/door/Cargo.lock') }}
+          restore-keys: |
+            ubuntu-reference-client-
+
+      - name: Install worker-build 0.8.4
+        run: worker-build --version 2>/dev/null | grep -q '0.8.4' || cargo install --locked --force worker-build@0.8.4
+
+      - name: Build the door test Worker
+        working-directory: tests/workerd/door
+        run: worker-build --release
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+
+      - name: Run the reference client against the door
+        working-directory: tests/workerd
+        run: |
+          npm ci
+          node reference-client.mjs
 
   # Verify both published manifests, staging the core in Cargo's temporary
   # registry so the adapter can resolve it before the core is published.

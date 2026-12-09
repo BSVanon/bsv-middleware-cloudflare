@@ -108,7 +108,7 @@ pub async fn issue_refund(
     let wallet = ProtoWallet::new(Some(private_key.clone()));
     let server_identity = wallet.identity_key().to_hex();
 
-    let refund_prefix = create_nonce(&wallet, None, originator)
+    let refund_prefix = create_nonce(&wallet, None, Some(originator))
         .await
         .map_err(|e| RefundError::KeyDerivation(format!("Nonce creation: {}", e)))?;
     let mut suffix_bytes = [0u8; 32];
@@ -226,9 +226,12 @@ pub async fn issue_refund(
 
     let mut beef = Beef::from_binary(&input_beef_bytes)
         .map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
-    beef.merge_raw_tx(signed_tx, None);
+    beef.merge_raw_tx(signed_tx, None)
+        .map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
+    let subject =
+        bsv_sdk::Txid::from_hex(&txid).map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
     let beef_bytes = beef
-        .to_binary_atomic(&txid)
+        .to_binary_atomic(subject)
         .map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
 
     Ok(RefundInfo {

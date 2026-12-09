@@ -2,18 +2,18 @@
 
 The runtime-free rules of BSV BRC-103/104 authentication and BRC-29 payment verification: what a server must
 compute and decide, with no transport, no store, no clock and no network of its own. A host crate adapts these
-rules to its runtime; `bsv-middleware-cloudflare` 0.7.0 is the Cloudflare Workers host.
+rules to its runtime; `bsv-middleware-cloudflare` 0.8.0 is the Cloudflare Workers host.
 
 ## Install
 
 ```toml
-bsv-middleware-core = "0.4.8"
+bsv-middleware-core = "0.5.0"
 ```
 
-The SDK floor is bsv-rs 0.8.15 (caret, since core 0.4.8); core 0.4.0 provides a source API and an optional work limit.
-Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment (below).
-A script declining under a work bound is payer-side `Unverifiable` with
-`SpendRefused`, naming the decline and input (400 `ERR_PAYMENT_INVALID` in the adapter).
+The SDK requirement is bsv-rs 0.9.5 (caret: 0.9.5 or a later 0.9 patch, since core 0.5.0); core 0.4.0 provides a source API and an optional work limit.
+Every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a payment, measured on the decoded transaction (below).
+A script declined under a work bound the host names is the host's `Unverifiable` with
+`WorkNotJudged`, naming the input and the cause: not judged (422 `ERR_PAYMENT_WORK` in the adapter).
 The crates set no work bound themselves; every script is held to
 `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000) bytes of stack memory per stack unless the
 host names another figure; bsv-rs advisory GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB
@@ -63,7 +63,8 @@ if let PaymentVerdict::Unverifiable { reason } = &verdict {
 ### A payment longer than this host reads: not judged
 
 Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400, 600 KiB) bytes of a
-payment, the BEEF or transaction as bytes, and refuses a longer one before it parses or
+payment, measured on the decoded transaction: the BEEF or transaction as bytes, never the length of an encoding
+(base64, JSON, a header's value or a multipart part) that carried them. It refuses a longer one before it parses or
 verifies any of it. A Worker's isolate is memory-limited, and a door bounds what it reads.
 A door that takes a slice compares its length
 before any reader is built; `verify_brc29_payment_stream` counts the bytes as it pulls
@@ -181,7 +182,7 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-The fleet uses `1000000` units per input; a one-input P2PKH witness needs 490.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 490.
 A resource decline is payer-side, 400 `ERR_PAYMENT_INVALID`, with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
 total request work (Paid defaults to 30 seconds); this release adds no request clock.
@@ -193,7 +194,7 @@ only the handler payload is copied out, and base64 decodes in 3 KB chunks.
 The x402 helper switches above **8,192 bytes of payment JSON**, when multipart
 is advertised. It sends an `x-bsv-payment` JSON part and an optional binary
 `body` part. This is the helper's threshold, replacing the design's approximate
-16 KB. The old `prepare_multipart_payment` remains available, deprecated.
+16 KB. `prepare_multipart_payment` is removed in adapter 0.8.0: call `split_multipart_payment`.
 BRC-104 authenticates the entire body before payment verification; its digest
 path holds one body copy. Signed refusal payloads keep their existing shape.
 
@@ -230,14 +231,22 @@ lives here; the caller may bound work per input.
 `verify_brc29_payment` runs, in order: the service gate (`None` is `NoHeaderService`, fail closed, before the bytes
 are read); the reader (a valid BEEF whose unproven transactions spend the parent outputs it carries; invalid bytes
 are `Unverifiable` with `InvalidBeef { offset, kind, .. }`, a refused spend `SpendRefused { txid, input, .. }`, at
-the soonest fault in stream order); the subject's output (`WrongScript`, then `Underpaid`); a proof's presence (none
+the soonest fault in stream order); with no Atomic prefix, a transaction written last that no unproven entry of the
+BEEF spends, by the reader's own answer (`last_entry_spend`; an entry proven by a BUMP is a mined transaction and is
+not counted) (else `Unverifiable` with `SubjectNotLast { last, spent_by }`, the door's own answer: "This door judges
+the transaction written last: write the payment last. The transaction written last is {last}; {spent_by}, written
+before it, spends it."; the adapter's 400 `ERR_SUBJECT_NOT_LAST`; and where the reader cannot tell, a transaction
+written last whose txid is also written earlier in the BEEF, `SubjectNotDetermined { last, reason }`, never an
+accept: "This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it:
+{last}, written last, is also written before it. Write each transaction once with the payment last, or name the
+payment with an Atomic prefix."; the adapter's 400 `ERR_SUBJECT_NOT_DETERMINED`); the subject's output (`WrongScript`, then `Underpaid`); a proof's presence (none
 is `Unverifiable` with `NoProof { txid }`, the transaction whose proof is absent); then SPV through the header
 service, each distinct root lowest height first: a root that differs from its header is `RootMismatch`; a root the
 service could not answer makes the verdict `Unverifiable` with `HeaderLookupFailed { height, .. }`, a refusal (fail
 closed, by the rule adopted 2026-10-08: an unchecked root is not evidence); every root matched is `Verified`.
 `verify_brc29_payment_verified` answers the same with the subject's txid (`VerifiedPayment { satoshis, txid }`).
 
-`UnverifiableReason` splits the class (the no-root ruling of 2026-10-09): `is_server_side()` is true for
+`UnverifiableReason` splits the class: `is_server_side()` is true for
 `HeaderLookupFailed` and `MiningContextUnavailable` (the host's 5xx with the quote kept; the same payment retried later) and false for every
 other reason (the payer's: the host's 4xx, no fields, another payment). `PaymentFault` (an `Err`) is the host's own
 fault alone: the server's key does not derive. A payer's bytes never produce an `Err`.
@@ -261,10 +270,13 @@ answer. A host implements it over whatever it has: an HTTP header service, a ser
 a fixture (`LookupFn` wraps a closure).
 
 **The stores are traits.** `PaymentPrefixStore` binds a derivation prefix to its first subject txid
-permanently (M14, BRC-105). `claim_prefix` returns `PrefixClaim::{Won, SameTransaction,
-OtherTransaction, Unknown}`. Only `Won` proceeds to the wallet. A released record can be re-taken
-only by its own txid; held and served records refuse even that txid. `release_prefix` retains the
-binding forever. The adapter provides `D1PrefixStore` (D1) and `KvPrefixStore` (KV).
+permanently (M14, BRC-105). `claim_prefix` returns `PrefixClaim::{Won, Retaken, SameTransaction,
+OtherTransaction, Unknown}`. Only `Won` and `Retaken` proceed to the wallet. A released record can be
+re-taken only by its own txid; held and served records refuse even that txid. `release_prefix`
+retains the binding forever. `Retaken` is a re-take of a released attempt answered by a store whose
+re-take is exact, used by every door that shares the wallet identity: on it alone a door serves a
+wallet answer of `accepted: true, isMerge: true`. Any other store answers a re-take `Won`. The adapter
+provides `D1PrefixStore` (D1, answers `Retaken`) and `KvPrefixStore` (KV, answers `Won`).
 
 **What a backend must offer.** A claim is one indivisible step against the backend: a
 compare-and-set, an upsert under a unique key read back in the same transaction, or a
@@ -289,7 +301,7 @@ waiting. The kit can show that a store races; it cannot show that a store never 
 and runs it in its own tests:
 
 ```rust,ignore
-// [dev-dependencies] bsv-middleware-core = { version = "0.4.8", features = ["conformance"] }
+// [dev-dependencies] bsv-middleware-core = { version = "0.5.0", features = ["conformance"] }
 let fail = |on: bool| store.fail(on); // the store's fault switch, if it has one
 conformance::prefix_store(&store, "run-1").fault(&fail).run().await.unwrap();
 ```
@@ -303,7 +315,9 @@ and single-process hosts. `PAYMENT_NONCE_SCOPE` is deprecated and retained as a 
 
 - `brc29`: BRC-29 derivation (`expected_locking_script`, the sender's side, the derivation-prefix HMAC nonce)
   and the pays-us-correctly check (`verify_payment_output`). `payment_subject_txid` uses the same
-  subject selection: the Atomic BEEF's named transaction, otherwise the last transaction.
+  subject selection, from one parse of the bytes: the Atomic BEEF's named transaction, otherwise the last
+  transaction, which no unproven entry may spend (else `SubjectNotLast`; `SubjectNotDetermined` where the reader
+  cannot tell).
 - `spv`: the per-root decision (`decide_root`, pinned by a table) and the loop over a proof's roots
   (`check_roots`: the first mismatch decides, the lowest unanswered height is the `HeaderLookupFailed` height).
 - `brc104`: BRC-104 header names, the signed request and response payloads, the header pairs a message is sent as.
@@ -328,8 +342,8 @@ them, declares no executor, and its tests run on `tokio`'s current-thread runtim
 (`conformance/brc29-payment-vectors.json`, 22 cases, the stack review repository's owned file) through
 `verify_brc29_payment` with a stub service, reading the file the way a second implementation does: from JSON only,
 and checks the outcome as well as the word: only `Verified` serves; `spv-lookup-error` is refused as `Unverifiable`
-with `fields.height` (the ruling of 2026-10-08, the server's side); `spv-no-root` and `spv-incomplete-beef` are
-refused as `Unverifiable` with no fields (the ruling of 2026-10-09, the payer's side, the refusal naming the absent
+with `fields.height` (the server's side); `spv-no-root` and `spv-incomplete-beef` are
+refused as `Unverifiable` with no fields (the payer's side, the refusal naming the absent
 transaction, nothing asked of the service). The copy under this crate's `conformance/` is shipped in the package so
 the published crate runs the vectors on its own; the repository root's copy is pinned to the owner's bytes by
 digest, and this copy byte-identical to it, by the Workers adapter's runner.

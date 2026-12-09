@@ -16,9 +16,8 @@ pub use auth::{
     LaneAuthResult, SessionLaneOptions,
 };
 #[allow(deprecated)]
-pub use multipart::prepare_multipart_payment;
-#[allow(deprecated)]
 pub use payment::{
-    payment_headers, process_payment_with_storage, process_payment_with_storage_signed,
-    PaymentMiddlewareOptions, PaymentResult, PAYMENT_NONCE_SCOPE,
+    payment_headers, process_payment_with_storage, process_payment_with_storage_and_body,
+    process_payment_with_storage_signed, process_payment_with_storage_signed_and_body,
+    PaymentMiddlewareOptions, PaymentRequestBody, PaymentResult, PAYMENT_NONCE_SCOPE,
 };

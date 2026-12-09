@@ -195,9 +195,9 @@ fn crate_result_of(result: &Result<u64, PaymentVerifyError>) -> String {
 /// them).
 fn txids_named(tx: &Transaction, out: &mut Vec<String>) {
     out.push(tx.id());
-    for input in &tx.inputs {
+    for input in tx.inputs() {
         if let Some(source) = &input.source_txid {
-            out.push(source.clone());
+            out.push(source.to_string());
         }
         if let Some(parent) = &input.source_transaction {
             txids_named(parent, out);
@@ -230,8 +230,8 @@ fn check_case_is_self_consistent(case: &Value, name: &str) -> Transaction {
     let tx = Transaction::from_beef(&hex::decode(s(txv, "beef_hex")).unwrap(), None).unwrap();
     assert_eq!(tx.id(), s(txv, "txid"), "{name}: txid");
     let listed = txv["outputs"].as_array().unwrap();
-    assert_eq!(tx.outputs.len(), listed.len(), "{name}: output count");
-    for (out, want) in tx.outputs.iter().zip(listed) {
+    assert_eq!(tx.outputs().len(), listed.len(), "{name}: output count");
+    for (out, want) in tx.outputs().iter().zip(listed) {
         assert_eq!(out.satoshis.unwrap_or(0), u(want, "satoshis"), "{name}");
         assert_eq!(
             out.locking_script.to_hex(),
@@ -549,7 +549,7 @@ fn script(server: &str, sender_identity: &str, prefix: &str) -> String {
 fn proven_beef(outputs: &[(String, u64)]) -> (Vec<u8>, String) {
     let mut tx = Transaction::new();
     tx.add_input(TransactionInput {
-        source_txid: Some("11".repeat(32)),
+        source_txid: Some(bsv_sdk::Txid::from_hex(&"11".repeat(32)).unwrap()),
         source_output_index: 0,
         ..Default::default()
     })
@@ -565,13 +565,16 @@ fn proven_beef(outputs: &[(String, u64)]) -> (Vec<u8>, String) {
     let txid = tx.id();
     let bump = MerklePath::new(
         PROOF_HEIGHT,
-        vec![vec![MerklePathLeaf::new_txid(0, txid.clone())]],
+        vec![vec![MerklePathLeaf::new_txid(
+            0,
+            bsv_sdk::Txid::from_hex(&txid).unwrap(),
+        )]],
     )
     .unwrap();
     let mut beef = Beef::new();
     beef.merge_bump(bump);
     beef.merge_transaction(tx);
-    (beef.to_binary(), txid)
+    (beef.to_binary().unwrap(), txid)
 }
 
 #[derive(Clone, Copy)]

@@ -10,13 +10,14 @@ Since 0.4.0 this is a two-crate workspace: `core/` is `bsv-middleware-core` (the
 no fetch, no KV/DO/D1, no clock; 0.4.1), and the root crate is the Workers adapter over it (0.7.2). M14 removes deprecated `process_payment` and requires a `PaymentPrefixStore` for payment entry points; other retained public items keep their paths. `src/api_surface_tests.rs` pins the fleet's call shapes.
 Since 0.5.0 the payment is read through bsv-rs 0.4's streaming reader with the scripts run, and nothing is refused
 for its counts. Since 0.7.7 (core 0.4.6) every door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` (614,400) bytes of a
-payment and refuses a longer one before parsing it: `UnverifiableReason::SizeNotJudged`, 413 `ERR_PAYMENT_SIZE`.
+payment, measured on the decoded transaction (the BEEF or transaction bytes, not the header's value or the multipart
+part as presented), and refuses a longer one before parsing it: `UnverifiableReason::SizeNotJudged`, 413 `ERR_PAYMENT_SIZE`.
 Since 0.5.1 (core 0.2.1) the floor is bsv-rs 0.4.1: a raw transaction with no input is the reader's invalid bytes
 (`InvalidBeef { kind: "NoInputs", .. }` at its leading byte, bsv-stack-lean #58/#59; the same change as
 bsv-middleware-rs 0.4.1), and the core's own `NoProof` for that shape stays beneath the reader as defense in depth.
 No behavior change for a host: payer-side, 400 either way; the 22 vectors are unchanged.
 
-Current release: adapter 0.7.10 / core 0.4.8, both on `bsv-rs = "0.8.15"` (caret, so a later 0.8 patch resolves), Rust 1.88.
+Current release: adapter 0.8.0 / core 0.5.0, both on `bsv-rs = "0.9.5"` (caret, so a later 0.9 patch resolves), Rust 1.88.
 Hashing uses bsv-rs `primitives::hash::{sha256, sha256_hmac, Sha256}`; no direct sha2 or hmac.
 
 ## Build
@@ -190,10 +191,11 @@ src/                     — bsv-middleware-cloudflare (the Workers adapter)
 |---|---|---|
 | 400 | `ERR_MALFORMED_PAYMENT` / `ERR_INVALID_DERIVATION_PREFIX` / `ERR_PAYMENT_FAILED` / `ERR_INVALID_PAYMENT` (a short or misdirected output, `RootMismatch`, a payer-side `Unverifiable`: invalid BEEF, a refused spend, no proof; the quote kept) / `ERR_SERIALIZATION` | payment / serialization |
 | 401 | `UNAUTHORIZED` / `ERR_INVALID_AUTH` / `ERR_SESSION_NOT_FOUND` / `ERR_REPLAYED_REQUEST`¹ | auth (every one an `AuthResult::Response` since 0.4.1, never an `Err`) |
-| 402 | `ERR_PAYMENT_REQUIRED` / `ERR_PAYMENT_FAILED`¹ (wallet rejected, fresh challenge attached) | payment |
-| 500 | `ERR_SERVER_MISCONFIGURED` (no auth first, `NoHeaderService`, a `PaymentFault`: the server's key) / `ERR_PAYMENT_INTERNAL` / `ERR_STORAGE` / `ERR_SDK` / `ERR_TRANSPORT` / `ERR_CONFIG` | payment / infra |
-| 503 | `ERR_PAYMENT_UNAVAILABLE` | Claim-store fault; retryable, `Retry-After: 5`, quote and prefix kept, no fresh challenge |
-| 503 | `ERR_HEADER_SERVICE_UNAVAILABLE`¹ (a server-side `Unverifiable`: the header service could not answer at `fields.height`; quote kept, retry the same payment) | payment (rendered directly, no `AuthCloudflareError` variant) |
+| 402 | `ERR_PAYMENT_REQUIRED` (no payment presented; the door's only 402) | payment |
+| 409 | `ERR_PAYMENT_REPLAYED` (the same payment again; a wallet result not newly accepted, with `txid` and `derivationPrefix`) | payment |
+| 500 | `ERR_SERVER_MISCONFIGURED` (no auth first) / `ERR_PAYMENT_INTERNAL` (`NoHeaderService`, a `PaymentFault`: the server's key) / `ERR_STORAGE` / `ERR_SDK` / `ERR_TRANSPORT` / `ERR_CONFIG` | payment / infra |
+| 503 | `ERR_PAYMENT_UNAVAILABLE` | Claim-store fault, or a challenge that cannot be made; retryable, `Retry-After: 5`, quote and prefix kept, no fresh challenge |
+| 503 | `ERR_HEADER_SERVICE_UNAVAILABLE`¹ (a server-side `Unverifiable`: the header service could not answer at `fields.height`; quote kept, `retryable: true`, `Retry-After: 5`, retry the same payment) | payment (rendered directly, no `AuthCloudflareError` variant) |
 
 ¹ Not in the Express reference — hardening additions (audit #30/#44; the 503 by the fail-closed ruling of 2026-10-08;
 the payer-side 400 for a missing proof by the no-root ruling of 2026-10-09).
@@ -217,11 +219,9 @@ Payment: `x-bsv-payment`, `x-bsv-payment-version`, `x-bsv-payment-satoshis-requi
 
 | What | Where |
 |---|---|
-| Express auth middleware (reference) | `~/bsv/auth-express-middleware/` |
-| Express payment middleware (reference) | `~/bsv/payment-express-middleware/` |
-| BSV SDK (used for auth, wallet, transaction) | `~/bsv/bsv-rs/` (crates.io: `bsv-rs = "0.8.15"`) |
-| Consumer example | `~/bsv/rust-message-box/` |
-| Agent consumers | `~/bsv/agents/{banana-agent,claude-agent,...}` |
+| Express auth middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/auth-express-middleware/` |
+| Express payment middleware (reference) | bsv-blockchain/ts-stack `packages/middleware/payment-express-middleware/` |
+| BSV SDK (used for auth, wallet, transaction) | crates.io: `bsv-rs = "0.9.5"` |
 
 ## The Durable Object session backend (0.3.3)
 

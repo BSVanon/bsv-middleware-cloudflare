@@ -173,6 +173,54 @@ fn memory_store_keeps_every_law_of_the_three_traits() {
     assert_eq!(report.checked.len(), 2 * sizes + 1 + sizes + 2 * sizes);
 }
 
+/// `MemoryStore` answers a re-take of its released record `Retaken`.
+/// A store that answers a re-take `Won` (one that cannot make its re-take
+/// exclusive answers so) keeps every law; a store that answers `Retaken`
+/// to a fresh claim breaks them.
+#[derive(Default)]
+struct RetakeAs(MemoryStore, bool);
+
+impl PaymentPrefixStore for RetakeAs {
+    async fn claim_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> Result<PrefixClaim, StoreError> {
+        let claim = self.0.claim_prefix(prefix, txid, agent).await?;
+        Ok(match (claim, self.1) {
+            (PrefixClaim::Retaken, false) => PrefixClaim::Won,
+            (PrefixClaim::Won, true) => PrefixClaim::Retaken,
+            (claim, _) => claim,
+        })
+    }
+
+    async fn release_prefix(&self, prefix: &str, txid: &str) -> Result<(), StoreError> {
+        self.0.release_prefix(prefix, txid).await
+    }
+}
+
+#[test]
+fn a_retake_answers_retaken_or_won_and_a_fresh_claim_never_retaken() {
+    let store = MemoryStore::new();
+    conformance::block_on(async {
+        assert_eq!(
+            store.claim_prefix("p", "a", "x").await.unwrap(),
+            PrefixClaim::Won
+        );
+        store.release_prefix("p", "a").await.unwrap();
+        assert_eq!(
+            store.claim_prefix("p", "a", "x").await.unwrap(),
+            PrefixClaim::Retaken
+        );
+    });
+    let won = RetakeAs::default();
+    conformance::block_on(conformance::prefix_store(&won, "won").run()).unwrap();
+    let fresh = RetakeAs(MemoryStore::new(), true);
+    let v = conformance::block_on(conformance::prefix_store(&fresh, "fresh").run()).unwrap_err();
+    assert!(v.detail.contains("Retaken"), "{v}");
+}
+
 #[tokio::test]
 async fn the_kit_runs_inside_a_runtime_too() {
     let store = MemoryStore::new();

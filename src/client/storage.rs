@@ -351,7 +351,7 @@ impl WorkerStorageClient {
 
         // Create session nonce (counterparty=None=Self, matching Go/TS).
         // create_nonce uses WalletInterface trait (async), which ProtoWallet implements.
-        let session_nonce = create_nonce(&self.wallet, None, ORIGINATOR)
+        let session_nonce = create_nonce(&self.wallet, None, Some(ORIGINATOR))
             .await
             .map_err(|e| AuthCloudflareError::SdkError(e.to_string()))?;
 
@@ -445,6 +445,9 @@ impl WorkerStorageClient {
                 key_id,
                 counterparty: Some(Counterparty::Other(response_msg.identity_key.clone())),
                 for_self: None,
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .map_err(|e| AuthCloudflareError::SdkError(e.to_string()))?;
 
@@ -614,6 +617,9 @@ impl WorkerStorageClient {
                 protocol_id: protocol,
                 key_id,
                 counterparty: Some(counterparty),
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .map_err(|e| AuthCloudflareError::SdkError(e.to_string()))?;
 

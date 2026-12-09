@@ -2,21 +2,22 @@
 //!
 //! Use [`D1PrefixStore`] with the stock middleware, or [`payment_prefix_gate`]
 //! before any wallet call in a custom door. Bindings never expire. The upsert
-//! and classification read run in one D1 batch transaction. Before deploying
+//! and the two classifying reads run in one D1 batch transaction. Before deploying
 //! 0.7.0, run both [`PAYMENT_CLAIMS_MIGRATION`] statements ONCE on existing
 //! tables. Legacy rows remain closed (`PrefixClaim::Unknown`). Refund keys
 //! keep their delete-on-release behavior through [`D1ClaimStore`].
 //!
-//! Fleet wire table (the host signs the returned body with BRC-104):
+//! `payment_prefix_gate`'s wire table (the host signs the returned body with BRC-104):
 //!
 //! | Claim | Result |
 //! |---|---|
-//! | Won | Proceed |
+//! | Won / Retaken | Proceed |
 //! | SameTransaction / Unknown | 409 ERR_PAYMENT_REPLAYED |
 //! | OtherTransaction | 400 ERR_PAYMENT_INVALID, no internalize or refund |
 //! | Fault, Closed | 503 ERR_PAYMENT_UNAVAILABLE, retryable, quote kept, Retry-After: 5 |
 //! | Fault, Open | Deprecated compatibility only; every door must use Closed |
-//! No refusal body includes a txid or internal fault detail.
+//! No body of this gate includes a txid or internal fault detail (the stock
+//! door's 409 of a payment the wallet did not take as new names its txid).
 
 use bsv_middleware_core::{PaymentPrefixStore, PrefixClaim, StoreError};
 use serde::Deserialize;
@@ -116,13 +117,22 @@ struct PrefixRow {
     txid: Option<String>,
 }
 
+/// `existed`: the prefix's row was there before the upsert, read in the
+/// same batch. A changed row that existed is the upsert's update branch: the
+/// bound transaction re-taking its released attempt, `Retaken`; one statement
+/// decides it, so one re-take alone is answered so.
 fn classify_prefix(
     changes: Option<usize>,
+    existed: bool,
     row: Option<PrefixRow>,
     txid: &str,
 ) -> Result<PrefixClaim, String> {
     if changes == Some(1) {
-        return Ok(PrefixClaim::Won);
+        return Ok(if existed {
+            PrefixClaim::Retaken
+        } else {
+            PrefixClaim::Won
+        });
     }
     match row {
         Some(PrefixRow { txid: Some(bound) }) if bound == txid => Ok(PrefixClaim::SameTransaction),
@@ -144,7 +154,8 @@ fn validate_txid(txid: &str) -> Result<(), String> {
     }
 }
 
-/// Claim a prefix with one atomic upsert and its read in the same D1 batch.
+/// Claim a prefix with one atomic upsert, a read before it and a read after
+/// it, in the same D1 batch. A re-take of a released attempt is `Retaken`.
 /// A missing change count never grants a win; a missing row is a fault.
 /// A txid that is not 64 lowercase hex characters faults before any store call.
 pub async fn claim_payment_prefix(
@@ -154,6 +165,10 @@ pub async fn claim_payment_prefix(
     agent: &str,
 ) -> Result<PrefixClaim, String> {
     validate_txid(txid)?;
+    let before = db
+        .prepare(PREFIX_READ_SQL)
+        .bind(&[prefix.into()])
+        .map_err(|e| e.to_string())?;
     let claim = db
         .prepare(PREFIX_CLAIM_SQL)
         .bind(&[prefix.into(), agent.into(), txid.into()])
@@ -163,25 +178,29 @@ pub async fn claim_payment_prefix(
         .bind(&[prefix.into()])
         .map_err(|e| e.to_string())?;
     let results = db
-        .batch(vec![claim, read])
+        .batch(vec![before, claim, read])
         .await
         .map_err(|e| e.to_string())?;
-    if results.len() != 2 {
+    if results.len() != 3 {
         return Err("prefix claim batch returned incomplete results".into());
     }
     if results.iter().any(|result| !result.success()) {
         return Err("prefix claim batch failed".into());
     }
-    let changes = results[0]
+    let existed = !results[0]
+        .results::<PrefixRow>()
+        .map_err(|e| e.to_string())?
+        .is_empty();
+    let changes = results[1]
         .meta()
         .map_err(|e| e.to_string())?
         .and_then(|m| m.changes);
-    let row = results[1]
+    let row = results[2]
         .results::<PrefixRow>()
         .map_err(|e| e.to_string())?
         .into_iter()
         .next();
-    classify_prefix(changes, row, txid)
+    classify_prefix(changes, existed, row, txid)
 }
 
 impl PaymentPrefixStore for D1PrefixStore<'_> {
@@ -211,9 +230,7 @@ impl PaymentPrefixStore for D1PrefixStore<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultPosture {
     /// Compatibility for one release only. Every door must use `Closed`.
-    #[deprecated(
-        note = "refused by the owner's ruling of 2026-10-19 (m14 fail closed); every door fails closed"
-    )]
+    #[deprecated(note = "every door fails closed: use FaultPosture::Closed")]
     Open,
     /// Refuse with a retryable 503, retaining the quote.
     Closed,
@@ -238,7 +255,7 @@ pub enum PrefixGate {
 #[allow(deprecated)] // Preserve Open compatibility for one release.
 fn prefix_gate_answer(claim: Result<PrefixClaim, String>, posture: FaultPosture) -> PrefixGate {
     let (status, code, description) = match claim {
-        Ok(PrefixClaim::Won) => return PrefixGate::Proceed,
+        Ok(PrefixClaim::Won | PrefixClaim::Retaken) => return PrefixGate::Proceed,
         Ok(PrefixClaim::SameTransaction | PrefixClaim::Unknown) => (409, "ERR_PAYMENT_REPLAYED", "This payment is already being processed or was already used. Retry without payment to get a fresh quote."),
         Ok(PrefixClaim::OtherTransaction) => (400, "ERR_PAYMENT_INVALID", "Payment rejected: this derivation prefix was already used by another transaction (BRC-105: each prefix pays once). Nothing was internalized; get a fresh quote."),
         Err(detail) if posture == FaultPosture::Open => return PrefixGate::Fault { detail },
@@ -365,6 +382,11 @@ mod tests {
         }
         fn claim_as(db: &mut Connection, prefix: &str, txid: &str, agent: &str) -> PrefixClaim {
             let batch = db.transaction().unwrap();
+            let existed = batch
+                .query_row(PREFIX_READ_SQL, [prefix], |_| Ok(()))
+                .optional()
+                .unwrap()
+                .is_some();
             let changes = batch
                 .execute(PREFIX_CLAIM_SQL, [prefix, agent, txid])
                 .unwrap();
@@ -374,7 +396,7 @@ mod tests {
                 })
                 .optional()
                 .unwrap();
-            let result = classify_prefix(Some(changes), row, txid).unwrap();
+            let result = classify_prefix(Some(changes), existed, row, txid).unwrap();
             batch.commit().unwrap();
             result
         }
@@ -387,7 +409,7 @@ mod tests {
             assert_eq!(db.execute(PREFIX_RELEASE_SQL, ["p", "a"]).unwrap(), 1);
             assert_eq!(claim(db, "p", "b"), PrefixClaim::OtherTransaction);
             assert_eq!(db.execute(RELEASE_SQL, ["p"]).unwrap(), 0);
-            assert_eq!(claim(db, "p", "a"), PrefixClaim::Won);
+            assert_eq!(claim(db, "p", "a"), PrefixClaim::Retaken);
             assert_eq!(claim(db, "p", "a"), PrefixClaim::SameTransaction);
             assert_eq!(db.execute(CLAIM_SQL, ["refund:key", "agent"]).unwrap(), 1);
             assert_eq!(db.execute(RELEASE_SQL, ["refund:key"]).unwrap(), 1);
@@ -423,7 +445,7 @@ mod tests {
         assert_eq!(migrated.execute(PREFIX_RELEASE_SQL, ["p", "a"]).unwrap(), 1);
         assert_eq!(
             claim_as(&mut migrated, "p", "a", "new-agent"),
-            PrefixClaim::Won
+            PrefixClaim::Retaken
         );
         let (agent, created): (String, i64) = migrated
             .query_row(
@@ -465,6 +487,7 @@ mod tests {
         assert_eq!(
             classify_prefix(
                 None,
+                true,
                 Some(PrefixRow {
                     txid: Some("a".into())
                 }),
@@ -473,13 +496,17 @@ mod tests {
             .unwrap(),
             PrefixClaim::SameTransaction
         );
-        assert!(classify_prefix(None, None, "a").is_err());
+        assert!(classify_prefix(None, false, None, "a").is_err());
     }
 
     #[test]
     fn payment_prefix_gate_answers() {
         assert_eq!(
             prefix_gate_answer(Ok(PrefixClaim::Won), FaultPosture::Closed),
+            PrefixGate::Proceed
+        );
+        assert_eq!(
+            prefix_gate_answer(Ok(PrefixClaim::Retaken), FaultPosture::Closed),
             PrefixGate::Proceed
         );
         for (claim, status, code) in [
@@ -536,7 +563,7 @@ mod tests {
 
 /// The conformance kit (`bsv_middleware_core::store::conformance`) against
 /// the statements [`D1PrefixStore`] and [`D1ClaimStore`] send, on SQLite:
-/// one upsert and its classifying read in one transaction, as one D1 batch.
+/// one upsert between its two classifying reads in one transaction, as one D1 batch.
 /// Each call awaits before and after its batch, as a D1 call does.
 #[cfg(test)]
 mod conformance_on_sqlite {
@@ -606,6 +633,11 @@ mod conformance_on_sqlite {
             let result = {
                 let mut db = self.0.db.borrow_mut();
                 let batch = db.transaction().unwrap();
+                let existed = batch
+                    .query_row(PREFIX_READ_SQL, [prefix], |_| Ok(()))
+                    .optional()
+                    .unwrap()
+                    .is_some();
                 let changes = batch
                     .execute(PREFIX_CLAIM_SQL, [prefix, agent, txid])
                     .unwrap();
@@ -616,7 +648,7 @@ mod conformance_on_sqlite {
                     .optional()
                     .unwrap();
                 batch.commit().unwrap();
-                classify_prefix(Some(changes), row, txid)
+                classify_prefix(Some(changes), existed, row, txid)
             };
             YieldOnce(false).await;
             result.map_err(StoreError::new)

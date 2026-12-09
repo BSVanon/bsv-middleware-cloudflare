@@ -59,7 +59,7 @@ impl SessionBinding {
 pub enum AuthError {
     /// The message is not a valid BRC-103 message for this session.
     InvalidAuthentication(String),
-    /// The server's own key is not usable.
+    /// The server's own key, or its randomness source, is not usable.
     Config(String),
     /// The SDK refused (a key that does not parse, a signature it cannot build).
     Sdk(String),
@@ -113,6 +113,9 @@ pub fn sign_message(
         protocol_id: auth_protocol(),
         key_id,
         counterparty: Some(Counterparty::Other(peer_key)),
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
 
     message.signature = Some(result.signature);
@@ -156,6 +159,9 @@ pub fn verify_message_signature(
         key_id,
         counterparty: Some(Counterparty::Other(session_identity)),
         for_self: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     });
 
     match result {
@@ -191,6 +197,9 @@ pub fn verify_message_digest(
         key_id,
         counterparty: Some(Counterparty::Other(session_identity)),
         for_self: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     });
 
     match result {
@@ -211,10 +220,22 @@ pub fn message_identity_is_sessions(message: &AuthMessage, session: &SessionBind
 
 /// A random nonce (32 bytes, base64), for general messages. Session nonces
 /// are HMAC nonces instead ([`create_session_nonce`]).
-pub fn generate_random_nonce() -> String {
+///
+/// When the randomness source fails, no nonce is issued: the failure is
+/// `Err(AuthError::Config(..))`, and the message that needed the nonce is
+/// not built.
+pub fn generate_random_nonce() -> Result<String, AuthError> {
+    random_nonce_from(getrandom::getrandom)
+}
+
+/// A nonce of 32 bytes drawn by `fill`, or `fill`'s failure.
+fn random_nonce_from(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<String, AuthError> {
     let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).unwrap_or_default();
-    bsv_sdk::primitives::to_base64(&bytes)
+    fill(&mut bytes)
+        .map_err(|e| AuthError::Config(format!("randomness source unavailable: {e}")))?;
+    Ok(bsv_sdk::primitives::to_base64(&bytes))
 }
 
 /// The server's identity key, from its wallet.
@@ -225,6 +246,9 @@ pub fn server_identity_key(wallet: &ProtoWallet) -> Result<PublicKey, AuthError>
         key_id: None,
         counterparty: None,
         for_self: None,
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
     })?;
     Ok(PublicKey::from_hex(&identity_result.public_key)?)
 }
@@ -236,7 +260,7 @@ pub async fn create_session_nonce(
     wallet: &ProtoWallet,
     originator: &str,
 ) -> Result<String, AuthError> {
-    Ok(create_nonce(wallet, None, originator).await?)
+    Ok(create_nonce(wallet, None, Some(originator)).await?)
 }
 
 /// The signed `InitialResponse` to a peer's `InitialRequest`, for a session
@@ -266,7 +290,7 @@ pub fn sign_general_message(
     payload: Vec<u8>,
 ) -> Result<AuthMessage, AuthError> {
     let mut message = AuthMessage::new(MessageType::General, server_identity_key(wallet)?);
-    message.nonce = Some(generate_random_nonce());
+    message.nonce = Some(generate_random_nonce()?);
     message.your_nonce = session.peer_nonce.clone();
     message.payload = Some(payload);
     sign_message(wallet, &mut message, session)?;
@@ -283,7 +307,10 @@ pub fn sign_http_response(
     sign_general_message(wallet, session, response.to_payload())
 }
 
-/// The signed `CertificateResponse` carrying `certificates` for this session.
+/// The signed `CertificateResponse` carrying `certificates` for this session:
+/// a fresh random `nonce`, `initial_nonce` = the session nonce, `your_nonce`
+/// = the peer's handshake nonce, as the reference `Peer` writes it and as a
+/// bsv-rs peer requires it at intake.
 pub fn build_certificate_response(
     wallet: &ProtoWallet,
     session: &SessionBinding,
@@ -293,7 +320,8 @@ pub fn build_certificate_response(
         MessageType::CertificateResponse,
         server_identity_key(wallet)?,
     );
-    response.nonce = Some(generate_random_nonce());
+    response.nonce = Some(generate_random_nonce()?);
+    response.initial_nonce = Some(session.session_nonce.clone());
     response.your_nonce = session.peer_nonce.clone();
     response.certificates = Some(certificates);
     sign_message(wallet, &mut response, session)?;
@@ -490,10 +518,27 @@ mod tests {
         ));
     }
 
+    /// A nonce is drawn from the randomness source or not issued at all:
+    /// when the source fails, its caller is handed the failure.
+    #[test]
+    fn a_nonce_is_not_issued_when_the_randomness_source_fails() {
+        let failed = random_nonce_from(|_| Err(getrandom::Error::UNSUPPORTED));
+        assert!(matches!(failed, Err(AuthError::Config(_))), "{failed:?}");
+        let drawn = random_nonce_from(|bytes| {
+            bytes.fill(7);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            bsv_sdk::primitives::from_base64(&drawn).unwrap(),
+            vec![7u8; 32]
+        );
+    }
+
     #[test]
     fn test_random_nonces_differ_and_decode_to_32_bytes() {
-        let a = generate_random_nonce();
-        let b = generate_random_nonce();
+        let a = generate_random_nonce().unwrap();
+        let b = generate_random_nonce().unwrap();
         assert_ne!(a, b);
         assert_eq!(bsv_sdk::primitives::from_base64(&a).unwrap().len(), 32);
     }
@@ -512,7 +557,7 @@ mod tests {
         let wallet = test_wallet(SERVER_KEY_HEX);
         let nonce = create_session_nonce(&wallet, "core-test").await.unwrap();
         assert!(
-            bsv_sdk::auth::utils::verify_nonce(&nonce, &wallet, None, "core-test")
+            bsv_sdk::auth::utils::verify_nonce(&nonce, &wallet, None, Some("core-test"))
                 .await
                 .unwrap()
         );
@@ -520,7 +565,7 @@ mod tests {
             &nonce,
             &test_wallet(OTHER_KEY_HEX),
             None,
-            "core-test"
+            Some("core-test")
         )
         .await
         .unwrap_or_default());

@@ -105,8 +105,18 @@ pub trait ClaimStore {
 /// The result of claiming a permanently transaction-bound payment prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixClaim {
-    /// Fresh binding, or the bound transaction re-taking its released attempt.
+    /// A fresh binding: no record held this prefix. A store whose re-take is
+    /// not exclusive also answers `Won` to the bound transaction re-taking its
+    /// released attempt.
     Won,
+    /// The bound transaction re-taking its released attempt (an attempt whose
+    /// wallet call ended in an error), answered to one re-take alone. A door
+    /// serves a wallet answer of `accepted: true, isMerge: true` on this claim
+    /// and on no other. A store answers `Retaken` only when its re-take is
+    /// exact (one indivisible step, as its claim) and every door that shares
+    /// the wallet identity claims its prefixes through it; any other store
+    /// answers such a re-take `Won`.
+    Retaken,
     /// The bound transaction already holds or has served this prefix.
     SameTransaction,
     /// Another transaction bound this prefix first, even if released.
@@ -118,15 +128,17 @@ pub enum PrefixClaim {
 /// A permanent binding from a BRC-29 derivation prefix to its first subject txid.
 ///
 /// Claim atomically before any wallet call. Only the bound txid can re-take a
-/// released record. Held and served records refuse even that txid. Records
-/// never expire. Storage faults are `Err`; callers must fail closed.
+/// released record, answered [`PrefixClaim::Retaken`] by an exact store and
+/// [`PrefixClaim::Won`] by one whose re-take is not exclusive. Held and served
+/// records refuse even that txid. Records never expire. Storage faults are
+/// `Err`; callers must fail closed.
 ///
 /// # What a backend must offer
 ///
 /// `claim_prefix` decides the binding in one indivisible step: a
 /// compare-and-set on the record, an upsert under the prefix's unique key
 /// whose result is read in the same transaction (the adapter's
-/// `D1PrefixStore`: one upsert and its classifying read in one D1 batch), or
+/// `D1PrefixStore`: one upsert between two classifying reads in one D1 batch), or
 /// a single-threaded actor that owns the prefix. No other claim of the
 /// prefix may come between the read that decides and the write that
 /// records.
@@ -264,7 +276,7 @@ impl PaymentPrefixStore for MemoryStore {
             Some((bound, _)) if bound != txid => Ok(PrefixClaim::OtherTransaction),
             Some((_, released)) if *released => {
                 *released = false;
-                Ok(PrefixClaim::Won)
+                Ok(PrefixClaim::Retaken)
             }
             Some(_) => Ok(PrefixClaim::SameTransaction),
         }
@@ -358,7 +370,7 @@ mod tests {
         );
         assert_eq!(
             store.claim_prefix("p", "a", "agent").await.unwrap(),
-            PrefixClaim::Won
+            PrefixClaim::Retaken
         );
         assert_eq!(
             store.claim_prefix("p", "a", "agent").await.unwrap(),

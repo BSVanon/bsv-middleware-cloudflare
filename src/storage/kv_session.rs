@@ -483,6 +483,9 @@ mod kv_retry_tests {
 /// statement; use it for exact M14 enforcement. After a release, edge-cached reads can still
 /// refuse the same txid as a replay for about 60 seconds. Values are `txid` or
 /// `released:txid`, never deleted or expired; the legacy `1` sentinel refuses reuse as `PrefixClaim::Unknown`.
+/// A re-take of a released attempt answers `PrefixClaim::Won`, never
+/// `PrefixClaim::Retaken`: two re-takes can both win here, so the stock door
+/// serves no wallet merge on a claim of this store.
 pub struct KvPrefixStore<'a>(pub &'a KvSessionStorage);
 
 use bsv_middleware_core::{PaymentPrefixStore, PrefixClaim, StoreError};
@@ -593,6 +596,12 @@ mod prefix_tests {
         assert_eq!(
             judge_prefix_value(Some("released:a"), "a"),
             PrefixClaim::Won
+        );
+        // A store with no compare-and-set cannot make a re-take exclusive:
+        // it answers `Won`, never `Retaken`.
+        assert_ne!(
+            judge_prefix_value(Some("released:a"), "a"),
+            PrefixClaim::Retaken
         );
         assert_eq!(
             judge_prefix_value(Some("released:a"), "b"),

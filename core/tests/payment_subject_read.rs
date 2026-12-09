@@ -83,9 +83,9 @@ fn outside_txid(i: u64) -> String {
 fn tx(spends: &[(String, u32)], outputs: &[(u64, Vec<u8>)]) -> Transaction {
     let mut tx = Transaction::new();
     for (txid, vout) in spends {
-        let mut input = TransactionInput::new(txid.clone(), *vout);
+        let mut input = TransactionInput::new(bsv_sdk::Txid::from_hex(txid).unwrap(), *vout);
         input.unlocking_script = Some(UnlockingScript::new());
-        tx.inputs.push(input);
+        tx.inputs_mut().push(input);
     }
     for (satoshis, script) in outputs {
         tx.add_output(TransactionOutput::new(
@@ -101,7 +101,10 @@ fn tx(spends: &[(String, u32)], outputs: &[(u64, Vec<u8>)]) -> Transaction {
 fn one_leaf_bump(txid: &str, height: u32) -> MerklePath {
     MerklePath::new(
         height,
-        vec![vec![MerklePathLeaf::new_txid(0, txid.to_string())]],
+        vec![vec![MerklePathLeaf::new_txid(
+            0,
+            bsv_sdk::Txid::from_hex(txid).unwrap(),
+        )]],
     )
     .unwrap()
 }
@@ -131,7 +134,7 @@ fn write_beef(
     w.write_u32_le(version);
     w.write_var_int(bumps.len() as u64);
     for bump in bumps {
-        w.write_bytes(&bump.to_binary());
+        w.write_bytes(&bump.to_binary().unwrap());
     }
     w.write_var_int(entries.len() as u64);
     for entry in entries {
@@ -184,7 +187,7 @@ fn generated(rng: &mut Rng, case: u64) -> (Vec<u8>, usize, u64) {
     let mut chain = vec![root];
     for hop in 0..hops {
         let prev = chain.last().unwrap();
-        let n_out = prev.outputs.len();
+        let n_out = prev.outputs().len();
         let mut spends: Vec<(String, u32)> = (0..n_out).map(|i| (prev.id(), i as u32)).collect();
         if rng.chance(30) {
             // The same parent output spent by several inputs.
@@ -215,7 +218,7 @@ fn generated(rng: &mut Rng, case: u64) -> (Vec<u8>, usize, u64) {
             })
             .collect()
     };
-    let tip_spends: Vec<(String, u32)> = (0..parent.outputs.len())
+    let tip_spends: Vec<(String, u32)> = (0..parent.outputs().len())
         .map(|i| (parent.id(), i as u32))
         .collect();
     let tip = tx(&tip_spends, &pay(rng));
@@ -298,9 +301,9 @@ fn shared_parent(outputs: usize, script_len: usize, inputs: usize, proven: bool)
     let subject = tx(&spends, &[(REQUIRED, our_script())]);
     let mut beef = Beef::new();
     let bump = proven.then(|| beef.merge_bump(one_leaf_bump(&parent.id(), 900_000)));
-    beef.merge_raw_tx(parent.to_binary(), bump);
-    beef.merge_raw_tx(subject.to_binary(), None);
-    beef.to_binary()
+    beef.merge_raw_tx(parent.to_binary(), bump).unwrap();
+    beef.merge_raw_tx(subject.to_binary(), None).unwrap();
+    beef.to_binary().unwrap()
 }
 
 /// The shapes the crate's own tests build (`brc29::test_support`, the
@@ -313,14 +316,14 @@ fn crate_fixtures() -> Vec<(String, Vec<u8>)> {
     let payment = tx(&[("11".repeat(32), 0)], &[(REQUIRED, ours.clone())]);
     let mut beef = Beef::new();
     beef.merge_transaction(payment.clone());
-    out.push(("unproven payment".into(), beef.to_binary()));
+    out.push(("unproven payment".into(), beef.to_binary().unwrap()));
     let mut beef = Beef::new();
     beef.merge_bump(one_leaf_bump(&payment.id(), 850_000));
     beef.merge_transaction(payment.clone());
-    out.push(("proven payment".into(), beef.to_binary()));
+    out.push(("proven payment".into(), beef.to_binary().unwrap()));
     out.push((
         "atomic payment of one transaction".into(),
-        beef.to_binary_atomic(&payment.id()).unwrap(),
+        beef.to_binary_atomic(payment.txid()).unwrap(),
     ));
     // beef_of: a rootless proven parent, then the subject (and Atomic forms).
     let rootless = tx(&[], &[(1, vec![0x52])]);
@@ -328,30 +331,36 @@ fn crate_fixtures() -> Vec<(String, Vec<u8>)> {
     let last = tx(&[(first.id(), 0)], &[(REQUIRED, ours.clone())]);
     let mut beef = Beef::new();
     let bump = beef.merge_bump(one_leaf_bump(&first.id(), 850_000));
-    beef.merge_raw_tx(first.to_binary(), Some(bump));
-    beef.merge_raw_tx(last.to_binary(), None);
-    out.push(("plain parent and subject".into(), beef.to_binary()));
+    beef.merge_raw_tx(first.to_binary(), Some(bump)).unwrap();
+    beef.merge_raw_tx(last.to_binary(), None).unwrap();
+    out.push(("plain parent and subject".into(), beef.to_binary().unwrap()));
     out.push((
         "atomic naming the subject".into(),
-        beef.to_binary_atomic(&last.id()).unwrap(),
+        beef.to_binary_atomic(last.txid()).unwrap(),
     ));
     out.push((
         "atomic naming the parent".into(),
-        beef.to_binary_atomic(&first.id()).unwrap(),
+        beef.to_binary_atomic(first.txid()).unwrap(),
     ));
     let mut unproven = Beef::new();
-    unproven.merge_raw_tx(first.to_binary(), None);
-    unproven.merge_raw_tx(last.to_binary(), None);
-    out.push(("unproven parent and subject".into(), unproven.to_binary()));
+    unproven.merge_raw_tx(first.to_binary(), None).unwrap();
+    unproven.merge_raw_tx(last.to_binary(), None).unwrap();
+    out.push((
+        "unproven parent and subject".into(),
+        unproven.to_binary().unwrap(),
+    ));
     // A forged stranger proven by its own BUMP, the subject last.
     let forged = tx(&[("11".repeat(32), 0)], &[(5, vec![0x53])]);
     let mut beef = Beef::new();
     beef.merge_bump(one_leaf_bump(&payment.id(), 850_000));
     beef.merge_bump(one_leaf_bump(&forged.id(), 850_000));
-    beef.merge_raw_tx(forged.to_binary(), Some(1));
-    beef.merge_raw_tx(payment.to_binary(), Some(0));
-    out.push(("forged stranger, then the subject".into(), beef.to_binary()));
-    out.push(("empty BEEF".into(), Beef::new().to_binary()));
+    beef.merge_raw_tx(forged.to_binary(), Some(1)).unwrap();
+    beef.merge_raw_tx(payment.to_binary(), Some(0)).unwrap();
+    out.push((
+        "forged stranger, then the subject".into(),
+        beef.to_binary().unwrap(),
+    ));
+    out.push(("empty BEEF".into(), Beef::new().to_binary().unwrap()));
     out.push(("no bytes".into(), Vec::new()));
     // stream_memory.rs: a proven parent under a chain of hops, written raw.
     let parent = tx(&[(outside_txid(0xaa), 0)], &[(1000, vec![0x75, 0x51])]);
@@ -367,7 +376,8 @@ fn crate_fixtures() -> Vec<(String, Vec<u8>)> {
             vec![0x75, 0x51]
         };
         let mut t = tx(&[(previous.clone(), 0)], &[(1000, lock)]);
-        t.inputs[0].unlocking_script = Some(UnlockingScript::from_binary(&[7u8; 1024]).unwrap());
+        t.inputs_mut()[0].unlocking_script =
+            Some(UnlockingScript::from_binary(&[7u8; 1024]).unwrap());
         previous = t.id();
         entries.push(Entry::Raw {
             tx: t.to_binary(),

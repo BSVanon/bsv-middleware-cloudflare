@@ -237,18 +237,19 @@ pub const LAW_PREFIX_ONE_TRANSACTION: &str = "prefix: one transaction, N claims"
 /// `OtherTransaction`; the winner's binding holds for every later claim.
 pub const LAW_PREFIX_MANY_TRANSACTIONS: &str = "prefix: N transactions, one prefix";
 /// A prefix won and released by one transaction, then N re-takes by that
-/// transaction: one `Won`, every other `SameTransaction`.
+/// transaction: one re-take (`Retaken`, or `Won` from a store whose re-take
+/// is not exclusive), every other `SameTransaction`.
 pub const LAW_PREFIX_RETAKE: &str = "prefix: N re-takes after a release";
 /// A prefix won by one transaction, then its release by that transaction
 /// started together with N claims (N - 1 re-takes by that transaction, one
 /// claim by another) and a release by the other transaction: the releases
-/// answer `Ok`, at most one re-take `Won`, every other `SameTransaction`,
+/// answer `Ok`, at most one re-take (`Retaken` or `Won`), every other `SameTransaction`,
 /// the other transaction `OtherTransaction`; afterwards the record is held
 /// if a re-take won and released if none did.
 pub const LAW_PREFIX_RELEASE_RACE: &str = "prefix: a release racing N claims";
 /// A prefix won by one transaction, then N releases by it started together,
-/// then N re-takes by it started together: one `Won`, every other
-/// `SameTransaction`.
+/// then N re-takes by it started together: one re-take (`Retaken` or `Won`),
+/// every other `SameTransaction`.
 pub const LAW_PREFIX_RELEASES: &str = "prefix: N releases, then N re-takes";
 /// The trait's sequential laws: held refuses its own transaction; release
 /// lets only the bound transaction re-take; another transaction is refused
@@ -574,6 +575,31 @@ fn expect<T: PartialEq + fmt::Debug>(
     }
 }
 
+/// A re-take of a released record: `Retaken`, or `Won` from a store whose
+/// re-take is not exclusive. A fresh claim is `Won` alone.
+fn is_retake(claim: PrefixClaim) -> bool {
+    matches!(claim, PrefixClaim::Won | PrefixClaim::Retaken)
+}
+
+/// [`expect`] for a re-take of a released record ([`is_retake`]).
+fn expect_retake(
+    law: &'static str,
+    n: usize,
+    step: &str,
+    got: PrefixClaim,
+) -> Result<(), Violation> {
+    if is_retake(got) {
+        Ok(())
+    } else {
+        Err(Violation {
+            law,
+            n,
+            schedule: None,
+            detail: format!("{step}: answered {got:?}, the law requires Retaken or Won"),
+        })
+    }
+}
+
 /// One answer of a race between claims and releases.
 enum Raced<T> {
     Claim(Result<T, StoreError>),
@@ -734,27 +760,35 @@ async fn one_transaction<S: PaymentPrefixStore>(
         held,
     )
     .await;
-    same_transaction_losers(law, n, answers)
+    same_transaction_losers(law, n, answers, false)
 }
 
-/// Exactly one `Won`, every other `SameTransaction`.
+/// Exactly one winner, every other `SameTransaction`. A winner of fresh
+/// claims is `Won`; of re-takes (`retake`), `Retaken` or `Won`.
 fn same_transaction_losers(
     law: &'static str,
     n: usize,
     answers: Vec<Result<PrefixClaim, StoreError>>,
+    retake: bool,
 ) -> Result<(), Violation> {
     let mut won = 0;
     for (i, answer) in answers.into_iter().enumerate() {
         match answer {
             Ok(PrefixClaim::Won) => won += 1,
+            Ok(PrefixClaim::Retaken) if retake => won += 1,
             Ok(PrefixClaim::SameTransaction) => {}
             Ok(other) => {
+                let allowed = if retake {
+                    "Retaken, Won or SameTransaction"
+                } else {
+                    "Won or SameTransaction"
+                };
                 return Err(Violation {
                     law,
                     n,
                     schedule: None,
-                    detail: format!("claim {i} answered {other:?}; only Won or SameTransaction"),
-                })
+                    detail: format!("claim {i} answered {other:?}; only {allowed}"),
+                });
             }
             Err(e) => return Err(fault(law, n, &format!("claim {i}"), &e)),
         }
@@ -864,12 +898,12 @@ async fn many_transactions<S: PaymentPrefixStore>(
         .claim_prefix(&prefix, &txids[winner], AGENT)
         .await
         .map_err(|e| fault(law, n, "the winner's re-take", &e))?;
-    expect(law, n, "the winner's re-take", answer, PrefixClaim::Won)
+    expect_retake(law, n, "the winner's re-take", answer)
 }
 
 /// Law (b'): a fresh prefix won by one transaction and released by it,
 /// then `n` re-takes by that transaction started together: exactly one
-/// `Won`, every other `SameTransaction`. Run under every schedule of
+/// re-take (`Retaken` or `Won`), every other `SameTransaction`. Run under every schedule of
 /// [`schedules`]`(n, RANDOM_SCHEDULES, DEFAULT_SEED)`.
 pub async fn prefix_retake<S: PaymentPrefixStore>(
     store: &S,
@@ -921,7 +955,7 @@ async fn retake<S: PaymentPrefixStore>(
         held,
     )
     .await;
-    same_transaction_losers(law, n, answers)
+    same_transaction_losers(law, n, answers, true)
 }
 
 /// The race law: a fresh prefix won by one transaction; then its release by
@@ -929,10 +963,10 @@ async fn retake<S: PaymentPrefixStore>(
 /// transaction and one release by another transaction, started together in
 /// that order (`n` claims, `n + 2` futures; [`Schedule::Ahead`]`(0)` holds
 /// the release back):
-/// the releases answer `Ok`, at most one re-take `Won` and every other
+/// the releases answer `Ok`, at most one re-take (`Retaken` or `Won`) and every other
 /// `SameTransaction`, the other transaction's claim `OtherTransaction`.
 /// Afterwards the record is held if a re-take won (a re-take answers
-/// `SameTransaction`) and released if none did (a re-take answers `Won`,
+/// `SameTransaction`) and released if none did (a re-take answers `Retaken` or `Won`,
 /// the next `SameTransaction`); another transaction is still refused. Run
 /// under every schedule of [`schedules`]`(n + 2, RANDOM_SCHEDULES,
 /// DEFAULT_SEED)`.
@@ -1005,61 +1039,61 @@ async fn release_race<S: PaymentPrefixStore>(
             Raced::Claim(Ok(claim)) if i == n => {
                 expect(law, n, &step, claim, PrefixClaim::OtherTransaction)?
             }
-            Raced::Claim(Ok(PrefixClaim::Won)) => won += 1,
+            Raced::Claim(Ok(PrefixClaim::Won | PrefixClaim::Retaken)) => won += 1,
             Raced::Claim(Ok(PrefixClaim::SameTransaction)) => {}
             Raced::Claim(Ok(claim)) => {
                 return Err(Violation {
                     law,
                     n,
                     schedule: None,
-                    detail: format!("{step} answered {claim:?}; only Won or SameTransaction"),
+                    detail: format!(
+                        "{step} answered {claim:?}; only Retaken, Won or SameTransaction"
+                    ),
                 })
             }
         }
     }
     at_most_one(law, n, "the number of Won", won)?;
-    let check = |who: &str, step: String, want: PrefixClaim| {
+    let check = |who: &str, step: String, want: Option<PrefixClaim>| {
         let who = who.to_string();
         async move {
             let got = store
                 .claim_prefix(prefix, &who, AGENT)
                 .await
                 .map_err(|e| fault(law, n, &step, &e))?;
-            expect(law, n, &step, got, want)
+            match want {
+                Some(want) => expect(law, n, &step, got, want),
+                None => expect_retake(law, n, &step, got),
+            }
         }
     };
     if won == 1 {
         check(
             txid,
             "after the race (one Won): a re-take".into(),
-            PrefixClaim::SameTransaction,
+            Some(PrefixClaim::SameTransaction),
         )
         .await?;
     } else {
-        check(
-            txid,
-            "after the race (no Won): a re-take".into(),
-            PrefixClaim::Won,
-        )
-        .await?;
+        check(txid, "after the race (no Won): a re-take".into(), None).await?;
         check(
             txid,
             "after the race (no Won): a second re-take".into(),
-            PrefixClaim::SameTransaction,
+            Some(PrefixClaim::SameTransaction),
         )
         .await?;
     }
     check(
         other,
         "after the race: a claim by another transaction".into(),
-        PrefixClaim::OtherTransaction,
+        Some(PrefixClaim::OtherTransaction),
     )
     .await
 }
 
 /// The releases law: a fresh prefix won by one transaction, then `n`
 /// releases by that transaction started together, then `n` re-takes by it
-/// started together: the releases answer `Ok`, exactly one re-take `Won`,
+/// started together: the releases answer `Ok`, exactly one re-take (`Retaken` or `Won`),
 /// every other `SameTransaction`. Both are driven under each schedule of
 /// [`schedules`]`(n, RANDOM_SCHEDULES, DEFAULT_SEED)`.
 pub async fn prefix_releases<S: PaymentPrefixStore>(
@@ -1119,7 +1153,7 @@ async fn releases<S: PaymentPrefixStore>(
         held,
     )
     .await;
-    same_transaction_losers(law, n, answers)
+    same_transaction_losers(law, n, answers, true)
 }
 
 /// Law (c): the sequential laws of [`PaymentPrefixStore`]. A held record
@@ -1188,12 +1222,12 @@ pub async fn prefix_sequential<S: PaymentPrefixStore>(
         PrefixClaim::OtherTransaction,
     )
     .await?;
-    claim(
-        &a,
-        "the released record, its own transaction",
-        PrefixClaim::Won,
-    )
-    .await?;
+    let step = "the released record, its own transaction";
+    let got = store
+        .claim_prefix(&prefix, &a, AGENT)
+        .await
+        .map_err(|e| fault(law, 1, step, &e))?;
+    expect_retake(law, 1, step, got)?;
     claim(
         &a,
         "the re-taken record, its own transaction",

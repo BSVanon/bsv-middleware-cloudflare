@@ -654,6 +654,9 @@ mod tests {
                 key_id: Some(key_id.clone()),
                 counterparty: Some(Counterparty::Other(server_identity.clone())),
                 for_self: Some(false),
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .expect("client public key derivation")
             .public_key;
@@ -717,6 +720,9 @@ mod tests {
                 key_id: Some(key_id.clone()),
                 counterparty: Some(Counterparty::Other(server_identity)),
                 for_self: Some(false),
+                privileged: None,
+                privileged_reason: None,
+                seek_permission: None,
             })
             .expect("client derive")
             .public_key;

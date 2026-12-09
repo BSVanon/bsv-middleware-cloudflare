@@ -19,7 +19,7 @@
 use bsv_sdk::auth::utils::{create_nonce, verify_nonce};
 use bsv_sdk::primitives::hash::hash160;
 use bsv_sdk::primitives::{PrivateKey, PublicKey};
-use bsv_sdk::transaction::Transaction;
+use bsv_sdk::transaction::{Beef, BeefParseBudget, Transaction};
 use bsv_sdk::wallet::{Counterparty, GetPublicKeyArgs, ProtoWallet, Protocol, SecurityLevel};
 
 use crate::verdict::{PaymentFault, PaymentVerdict, UnverifiableReason};
@@ -99,15 +99,26 @@ pub(crate) fn derive_expected_script(
     // The sender derived OUR child key with themselves as sender
     // (for_self=false from their side); we derive the same key from our
     // side with for_self=true. BRC-42 guarantees both derivations agree.
-    let derived = wallet
-        .get_public_key(GetPublicKeyArgs {
-            identity_key: false,
-            protocol_id: Some(brc29_protocol()),
-            key_id: Some(brc29_key_id(derivation_prefix, derivation_suffix)),
-            counterparty: Some(Counterparty::Other(sender_pubkey)),
-            for_self: Some(true),
-        })
-        .map_err(|e| PaymentFault::KeyDerivation(e.to_string()))?;
+    // The server's key and the sender's key are read above: a parameter
+    // the wallet refuses here is the payer's (the key id is the payer's
+    // prefix and suffix), by its class; any other refusal is the host's.
+    let derived = match wallet.get_public_key(GetPublicKeyArgs {
+        identity_key: false,
+        protocol_id: Some(brc29_protocol()),
+        key_id: Some(brc29_key_id(derivation_prefix, derivation_suffix)),
+        counterparty: Some(Counterparty::Other(sender_pubkey)),
+        for_self: Some(true),
+        privileged: None,
+        privileged_reason: None,
+        seek_permission: None,
+    }) {
+        Ok(derived) => derived,
+        Err(bsv_sdk::Error::WalletRefusal {
+            class: bsv_sdk::WalletRefusalClass::InvalidParameter,
+            message,
+        }) => return Ok(Err(UnverifiableReason::KeyDerivation(message))),
+        Err(e) => return Err(PaymentFault::KeyDerivation(e.to_string())),
+    };
 
     let pubkey_bytes = hex::decode(&derived.public_key)
         .map_err(|e| PaymentFault::KeyDerivation(format!("Invalid derived pubkey hex: {}", e)))?;
@@ -136,6 +147,9 @@ pub fn sender_locking_script(
             key_id: Some(brc29_key_id(derivation_prefix, derivation_suffix)),
             counterparty: Some(Counterparty::Other(server_pubkey)),
             for_self: Some(false),
+            privileged: None,
+            privileged_reason: None,
+            seek_permission: None,
         })
         .map_err(|e| PaymentFault::KeyDerivation(e.to_string()))?;
     let pubkey_bytes = hex::decode(&derived.public_key)
@@ -179,19 +193,70 @@ pub(crate) fn judge_output(
 }
 
 /// The payment's subject: the Atomic BEEF's named transaction, otherwise the
-/// last entry, read alone. Its input ancestry is not linked: the output check
-/// and the subject's txid read the subject's own fields, which linking never
-/// changes. Bytes that are not a BEEF, or a BEEF that does not carry its
-/// subject as a transaction, are the payer's
+/// last entry, read alone from one parse of the bytes. Its input ancestry is
+/// not linked: the output check and the subject's txid read the subject's
+/// own fields, which linking never changes. The parse carries the
+/// proportional parse budget at [`PAYMENT_PARSE_OVERHEAD_MULTIPLE`], which no
+/// payment within the door's figure reaches. With no Atomic prefix the
+/// reader's answer on the transaction written last decides
+/// ([`Beef::last_entry_spend`], asked on the BEEF as read): an unproven entry
+/// that spends it is the door's own answer
+/// [`SubjectNotLast`](UnverifiableReason::SubjectNotLast), and a BEEF for
+/// which the reader cannot tell is
+/// [`SubjectNotDetermined`](UnverifiableReason::SubjectNotDetermined).
+/// Bytes that are not a BEEF, or a BEEF that does not carry its subject as a
+/// transaction, are the payer's
 /// [`MalformedTransaction`](UnverifiableReason::MalformedTransaction).
 /// A payment longer than [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT)
-/// is [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), before any of it
+/// bytes (the slice's length: the decoded transaction) is
+/// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), before any of it
 /// is parsed.
 fn read_payment_subject(tx_bytes: &[u8]) -> Result<Transaction, UnverifiableReason> {
     within_the_figure(tx_bytes)?;
-    Transaction::from_beef_subject(tx_bytes, None)
-        .map_err(|e| UnverifiableReason::MalformedTransaction(e.to_string()))
+    let malformed = |e: bsv_sdk::Error| UnverifiableReason::MalformedTransaction(e.to_string());
+    let beef = Beef::from_binary_with_parse_budget(
+        tx_bytes,
+        &BeefParseBudget::per_element_overhead_multiple(PAYMENT_PARSE_OVERHEAD_MULTIPLE),
+    )
+    .map_err(malformed)?;
+    let target = match beef.atomic_txid {
+        Some(atomic) => atomic,
+        None => beef.txs().last().map(|entry| entry.txid()).ok_or_else(|| {
+            malformed(bsv_sdk::Error::TransactionError(
+                "No transactions in BEEF".to_string(),
+            ))
+        })?,
+    };
+    let subject = beef
+        .find_txid(target)
+        .and_then(|entry| entry.tx().cloned())
+        .ok_or_else(|| {
+            malformed(bsv_sdk::Error::TransactionError(format!(
+                "Transaction {target} not found in BEEF"
+            )))
+        })?;
+    if beef.atomic_txid.is_none() {
+        if let Some(refusal) =
+            crate::payment_verify::last_written_refusal(target.to_string(), beef.last_entry_spend())
+        {
+            return Err(refusal);
+        }
+    }
+    Ok(subject)
 }
+
+/// The multiple of the proportional parse budget (bsv-rs's
+/// `BeefParseBudget::per_element_overhead_multiple`) the output check reads
+/// a payment under: each element of the BEEF (a BUMP, a transaction entry)
+/// may hold at most 96 times its own wire bytes in the reader's structures.
+/// 96 is above 68, the multiple bsv-rs 0.9.5 states (in the rustdoc of
+/// `per_element_overhead_multiple`) as the least that admits every element
+/// its reader admits on any target, so the budget refuses no element the
+/// reader admits. A parse of a payment at the figure holds at most
+/// 614,400 × 96 = 58,982,400 bytes, under half of a Worker isolate's 128 MB
+/// ("Memory per isolate",
+/// <https://developers.cloudflare.com/workers/platform/limits/>).
+pub const PAYMENT_PARSE_OVERHEAD_MULTIPLE: u64 = 96;
 
 /// The size decline of a slice longer than the door's figure, with its length.
 fn within_the_figure(tx_bytes: &[u8]) -> Result<(), UnverifiableReason> {
@@ -230,7 +295,8 @@ pub fn payment_subject_txid(tx_bytes: &[u8]) -> Result<String, UnverifiableReaso
 /// named output only, never a search for one that would pay. The subject is
 /// the Atomic BEEF's named transaction, else the last one, read alone (its
 /// input ancestry is not linked). A payment longer than
-/// [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT) is
+/// [`DEFAULT_PAYMENT_BYTES_LIMIT`](crate::DEFAULT_PAYMENT_BYTES_LIMIT) bytes
+/// (the slice's length: the decoded transaction) is
 /// [`SizeNotJudged`](UnverifiableReason::SizeNotJudged) before anything
 /// else is checked.
 pub fn verify_payment_output(
@@ -261,14 +327,14 @@ pub fn verify_payment_output(
     };
 
     let output = tx
-        .outputs
+        .outputs()
         .get(output_index)
         .map(|o| (o.satoshis.unwrap_or(0), o.locking_script.to_binary()));
     Ok(
         match judge_output(
             &expected,
             output_index,
-            tx.outputs.len(),
+            tx.outputs().len(),
             output.as_ref().map(|(sats, script)| (*sats, &script[..])),
             required_satoshis,
         ) {
@@ -285,7 +351,7 @@ pub async fn create_derivation_prefix(
     wallet: &ProtoWallet,
     originator: &str,
 ) -> Result<String, bsv_sdk::Error> {
-    create_nonce(wallet, None, originator).await
+    create_nonce(wallet, None, Some(originator)).await
 }
 
 /// Whether `derivation_prefix` is a nonce this server minted under
@@ -296,7 +362,7 @@ pub async fn verify_derivation_prefix(
     wallet: &ProtoWallet,
     originator: &str,
 ) -> bool {
-    verify_nonce(derivation_prefix, wallet, None, originator)
+    verify_nonce(derivation_prefix, wallet, None, Some(originator))
         .await
         .unwrap_or_default()
 }
@@ -335,7 +401,7 @@ pub(crate) mod test_support {
     pub fn payment_tx(script_hex: &str, satoshis: u64) -> Transaction {
         let mut tx = Transaction::new();
         tx.add_input(TransactionInput {
-            source_txid: Some("11".repeat(32)),
+            source_txid: Some(bsv_sdk::Txid::from_hex(&"11".repeat(32)).unwrap()),
             source_output_index: 0,
             ..Default::default()
         })
@@ -356,7 +422,7 @@ pub(crate) mod test_support {
     pub fn beef_with_unproven_payment(script_hex: &str, satoshis: u64) -> Vec<u8> {
         let mut beef = Beef::new();
         beef.merge_transaction(payment_tx(script_hex, satoshis));
-        beef.to_binary()
+        beef.to_binary().unwrap()
     }
 
     /// A BEEF holding ONE transaction proven by a one-leaf BUMP at
@@ -369,13 +435,16 @@ pub(crate) mod test_support {
         let txid = tx.id();
         let bump = MerklePath::new(
             PROOF_HEIGHT,
-            vec![vec![MerklePathLeaf::new_txid(0, txid.clone())]],
+            vec![vec![MerklePathLeaf::new_txid(
+                0,
+                bsv_sdk::Txid::from_hex(&txid).unwrap(),
+            )]],
         )
         .unwrap();
         let mut beef = Beef::new();
         beef.merge_bump(bump);
         beef.merge_transaction(tx);
-        (beef.to_binary(), txid)
+        (beef.to_binary().unwrap(), txid)
     }
 
     /// A transaction with no input, paying `outputs` (satoshis, script
@@ -396,9 +465,9 @@ pub(crate) mod test_support {
     /// signature): it unlocks `OP_TRUE` and nothing else.
     pub fn spending(parent: &Transaction, outputs: &[(u64, Vec<u8>)]) -> Transaction {
         let mut tx = rootless(outputs);
-        let mut input = TransactionInput::new(parent.id(), 0);
+        let mut input = TransactionInput::new(parent.txid(), 0);
         input.unlocking_script = Some(UnlockingScript::new());
-        tx.inputs.push(input);
+        tx.inputs_mut().push(input);
         tx
     }
 
@@ -412,15 +481,19 @@ pub(crate) mod test_support {
             beef.merge_bump(
                 MerklePath::new(
                     PROOF_HEIGHT,
-                    vec![vec![MerklePathLeaf::new_txid(0, root.clone())]],
+                    vec![vec![MerklePathLeaf::new_txid(
+                        0,
+                        bsv_sdk::Txid::from_hex(&root).unwrap(),
+                    )]],
                 )
                 .unwrap(),
             )
         });
         for (i, tx) in txs.iter().enumerate() {
-            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0));
+            beef.merge_raw_tx(tx.to_binary(), bump.filter(|_| i == 0))
+                .unwrap();
         }
-        (beef.to_binary(), root)
+        (beef.to_binary().unwrap(), root)
     }
 
     pub fn our_script() -> String {
@@ -436,6 +509,54 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    /// The output check's one parse of a payment carries the proportional
+    /// parse budget at the door's multiple.
+    #[test]
+    fn the_output_check_parses_under_the_proportional_budget() {
+        let doors = include_str!("brc29.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let flat: String = doors.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(flat.contains(
+            "Beef::from_binary_with_parse_budget(tx_bytes,&BeefParseBudget::per_element_overhead_multiple(PAYMENT_PARSE_OVERHEAD_MULTIPLE),)"
+        ));
+    }
+
+    /// The BRC-29 key id is the payer's prefix and suffix; the wallet refuses
+    /// one past its 800-character bound as an invalid parameter, and the
+    /// door answers that as the payer's, by type: a sender's `KeyDerivation`.
+    #[test]
+    fn a_key_id_past_the_wallets_bound_is_the_payers() {
+        let (beef, _) = beef_with_proven_payment(&our_script(), 1000);
+        let prefix = "p".repeat(64);
+        let verdict = |suffix_len: usize| {
+            verify_payment_output(
+                SERVER_KEY,
+                &sender_identity(),
+                &prefix,
+                &"s".repeat(suffix_len),
+                &beef,
+                0,
+                1000,
+            )
+        };
+        for within in [734, 735] {
+            assert!(matches!(
+                verdict(within),
+                Ok(PaymentVerdict::WrongScript { .. })
+            ));
+        }
+        for past in [736, 800] {
+            match verdict(past) {
+                Ok(PaymentVerdict::Unverifiable {
+                    reason: UnverifiableReason::KeyDerivation(text),
+                }) => assert!(text.contains("800"), "{text}"),
+                other => panic!("{past}: {other:?}"),
+            }
+        }
+    }
 
     /// The script the SENDER computes (their wallet, for_self=false toward the
     /// server) must equal the script the SERVER expects (for_self=true).
@@ -672,7 +793,7 @@ mod tests {
         let subject = spending(&parent, &[(1000, our_script_bytes())]);
         let (plain, _) = beef_of(&[&parent, &subject], true);
         let mut beef = bsv_sdk::transaction::Beef::from_binary(&plain).unwrap();
-        let atomic = beef.to_binary_atomic(&subject.id()).unwrap();
+        let atomic = beef.to_binary_atomic(subject.txid()).unwrap();
         for bytes in [plain, atomic] {
             let verdict = verify_payment_output(
                 SERVER_KEY,
@@ -695,7 +816,7 @@ mod tests {
         let (plain, _) = beef_of(&[&first, &last], true);
         assert_eq!(payment_subject_txid(&plain).unwrap(), last.id());
         let mut beef = bsv_sdk::transaction::Beef::from_binary(&plain).unwrap();
-        let atomic = beef.to_binary_atomic(&first.id()).unwrap();
+        let atomic = beef.to_binary_atomic(first.txid()).unwrap();
         assert_eq!(payment_subject_txid(&atomic).unwrap(), first.id());
         for bytes in [&plain, &atomic] {
             let txid = payment_subject_txid(bytes).unwrap();

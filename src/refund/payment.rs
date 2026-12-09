@@ -7,6 +7,14 @@
 //! itself. [`largest_full_refund`] is the most such a refund can return for a
 //! payment, and [`refund_status`] reads, by `listActions`, what the server
 //! lists for the refund.
+//!
+//! The refund names the payment's own output as an input, an output the
+//! server received as a wallet payment. It needs a storage server that lets
+//! such an output be named as an input, as the `bsv-wallet-infra-cloudflare`
+//! storage server does. The default server (`storage_url: None`) is not
+//! established to. A server that refuses it answers the error of its
+//! `createAction`, [`PaymentRefundError::Refund`] with
+//! [`RefundError::CreateAction`] and the server's words, with nothing signed.
 
 use super::{signer, RefundError, RefundInfo};
 use crate::client::WorkerStorageClient;
@@ -282,7 +290,7 @@ pub async fn issue_refund_from_payment(
     let wallet = ProtoWallet::new(Some(private_key.clone()));
     let server_identity = wallet.identity_key().to_hex();
 
-    let refund_prefix = create_nonce(&wallet, None, originator)
+    let refund_prefix = create_nonce(&wallet, None, Some(originator))
         .await
         .map_err(|e| RefundError::KeyDerivation(format!("Nonce creation: {}", e)))?;
     let mut suffix_bytes = [0u8; 32];
@@ -649,18 +657,24 @@ fn check_template(template: &Value, refund: &Refund<'_>) -> Result<(), String> {
 /// refund at output 0.
 fn check_signed(raw: &[u8], refund: &Refund<'_>) -> Result<(), String> {
     let tx = Transaction::from_binary(raw).map_err(|e| format!("the signed refund: {e}"))?;
-    if tx.inputs.len() != 1 {
-        return Err(format!("the signed refund has {} inputs", tx.inputs.len()));
+    if tx.inputs().len() != 1 {
+        return Err(format!(
+            "the signed refund has {} inputs",
+            tx.inputs().len()
+        ));
     }
-    let input = &tx.inputs[0];
-    let txid = input.get_source_txid().map_err(|e| e.to_string())?;
+    let input = &tx.inputs()[0];
+    let txid = input
+        .get_source_txid()
+        .map_err(|e| e.to_string())?
+        .to_string();
     if !txid.eq_ignore_ascii_case(&refund.payment.txid)
         || input.source_output_index != refund.payment.vout
     {
         return Err("the signed refund does not spend the payment output".into());
     }
     let first = tx
-        .outputs
+        .outputs()
         .first()
         .ok_or("the signed refund has no outputs")?;
     if first.satoshis != Some(refund.satoshis)
@@ -695,8 +709,11 @@ fn atomic_beef(template: &Value, signed_tx: Vec<u8>, txid: &str) -> Result<Vec<u
         .collect::<Result<Vec<u8>, _>>()?;
     let mut beef =
         Beef::from_binary(&bytes).map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
-    beef.merge_raw_tx(signed_tx, None);
-    beef.to_binary_atomic(txid)
+    beef.merge_raw_tx(signed_tx, None)
+        .map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
+    let subject =
+        bsv_sdk::Txid::from_hex(txid).map_err(|e| RefundError::BeefConstruction(e.to_string()))?;
+    beef.to_binary_atomic(subject)
         .map_err(|e| RefundError::BeefConstruction(e.to_string()))
 }
 
@@ -1012,7 +1029,8 @@ mod tests {
         let script =
             expected_locking_script(SERVER_KEY, &client, PAYMENT_PREFIX, PAYMENT_SUFFIX).unwrap();
         let mut parent = Transaction::new();
-        let mut input = TransactionInput::new("00".repeat(32), 0);
+        let mut input =
+            TransactionInput::new(bsv_sdk::Txid::from_hex(&"00".repeat(32)).unwrap(), 0);
         input.set_unlocking_script(UnlockingScript::new());
         parent.add_input(input).unwrap();
         parent
@@ -1022,7 +1040,7 @@ mod tests {
             ))
             .unwrap();
         let mut beef = Beef::new();
-        beef.merge_raw_tx(parent.to_binary(), None);
+        beef.merge_raw_tx(parent.to_binary(), None).unwrap();
         let payment = PaymentOutpoint {
             txid: parent.id(),
             vout: 0,
@@ -1046,7 +1064,7 @@ mod tests {
         FakeServer {
             stub: StubStorage { coins },
             payment,
-            input_beef: beef.to_binary(),
+            input_beef: beef.to_binary().unwrap(),
             answer,
             calls: Vec::new(),
             processed: None,
@@ -1084,8 +1102,9 @@ mod tests {
                 ]
             );
             let read = Beef::from_binary(&beef).unwrap();
-            assert!(read.find_txid(&txid).is_some());
-            assert!(read.find_txid(&server.payment.txid).is_some());
+            let txid_of = |hex: &str| bsv_sdk::Txid::from_hex(hex).unwrap();
+            assert!(read.find_txid(txid_of(&txid)).is_some());
+            assert!(read.find_txid(txid_of(&server.payment.txid)).is_some());
         }
     }
 
@@ -1223,13 +1242,13 @@ mod tests {
             let raw = signer::sign_create_action_template(&wallet, &template).unwrap();
             check_signed(&raw, &r).unwrap();
             let tx = Transaction::from_binary(&raw).unwrap();
-            assert_eq!(tx.inputs.len(), 1);
-            assert_eq!(tx.inputs[0].source_output_index, 0);
-            assert_eq!(tx.outputs.len(), 1);
-            assert_eq!(tx.outputs[0].satoshis, Some(largest));
+            assert_eq!(tx.inputs().len(), 1);
+            assert_eq!(tx.inputs()[0].source_output_index, 0);
+            assert_eq!(tx.outputs().len(), 1);
+            assert_eq!(tx.outputs()[0].satoshis, Some(largest));
             assert_eq!(payment_satoshis - largest, payment_refund_fee());
             assert_eq!(
-                hex::encode(tx.outputs[0].locking_script.to_binary()),
+                hex::encode(tx.outputs()[0].locking_script.to_binary()),
                 script
             );
         }
@@ -1278,11 +1297,11 @@ mod tests {
         let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
         let raw = signer::sign_create_action_template(&wallet, &template).unwrap();
         let tx = Transaction::from_binary(&raw).unwrap();
-        assert_eq!(tx.inputs.len(), 1);
-        assert_eq!(tx.outputs.len(), 2);
-        assert_eq!(tx.outputs[0].satoshis, Some(600));
-        assert_eq!(tx.outputs[1].satoshis, Some(1_000 - 600 - 23));
-        assert_eq!(tx.outputs[1].locking_script.to_binary().len(), 25);
+        assert_eq!(tx.inputs().len(), 1);
+        assert_eq!(tx.outputs().len(), 2);
+        assert_eq!(tx.outputs()[0].satoshis, Some(600));
+        assert_eq!(tx.outputs()[1].satoshis, Some(1_000 - 600 - 23));
+        assert_eq!(tx.outputs()[1].locking_script.to_binary().len(), 25);
     }
 
     #[test]

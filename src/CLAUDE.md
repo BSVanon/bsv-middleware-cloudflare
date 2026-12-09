@@ -86,7 +86,7 @@ lib.rs                    # Crate entry point, re-exports, init_panic_hook()
 | `AuthResult` | Enum: `Authenticated { context, request, session, body }` or `Response(Response)`. `body` is the raw request body bytes (populated for General messages, empty for handshake/unauthenticated). |
 | `AuthSession` | Session info for signing responses: `server_private_key`, `session_nonce`, `peer_nonce`, `peer_identity_key`, `request_id` |
 | `PaymentMiddlewareOptions<F>` | Config: `server_private_key`, `calculate_price` function (`Fn(&Request) -> u64`), `storage_url` (defaults to mainnet). Constructors: `new()`, `with_storage_url()` |
-| `PaymentResult` | Enum: `Free`, `Required(Response)`, `Verified(PaymentContext)`, `Failed(Response)`. `Verified` implies the wallet returned `accepted: true`; a rejected payment yields `Failed` with a 402 + fresh challenge. |
+| `PaymentResult` | Enum: `Free`, `Required(Response)`, `Verified(PaymentContext)`, `Failed(Response)`. `Verified` implies the wallet newly accepted it (`accepted: true`, `isMerge` absent or `false`); otherwise `Failed` with 409 `ERR_PAYMENT_REPLAYED` naming the txid and the derivation prefix, never a new challenge. |
 
 ### Context Types
 
@@ -298,7 +298,7 @@ Payment flow (`process_payment_with_storage`):
 1. Client makes request without payment
 2. Server returns **402 Payment Required** with `derivation_prefix` and `satoshis_required`
 3. Client constructs payment transaction, sends with `x-bsv-payment` header (JSON)
-4. Server verifies derivation prefix via HMAC nonce, **reads output 0 through the core's output check and decides its word** (`400 ERR_INVALID_PAYMENT` with the quote kept, no fresh challenge, when the output is short or pays another key, when the transaction is unreadable or has no output 0, and for any payer-side `Unverifiable`; `500 ERR_SERVER_MISCONFIGURED` on `NoHeaderService` or a `PaymentFault`; `503 ERR_HEADER_SERVICE_UNAVAILABLE` with the quote kept on a server-side `Unverifiable`), **binds it permanently to the subject txid through PaymentPrefixStore** (`400 ERR_INVALID_DERIVATION_PREFIX` if already used), internalizes payment via `WorkerStorageClient::internalize_action()`, and **gates on `accepted: true`** (`402 ERR_PAYMENT_FAILED` with a fresh challenge if the wallet rejected), then returns success
+4. Server verifies derivation prefix via HMAC nonce, **reads output 0 through the core's output check and decides its word** (`400 ERR_INVALID_PAYMENT` with the quote kept, no fresh challenge, when the output is short or pays another key, when the transaction is unreadable or has no output 0, and for any payer-side `Unverifiable`; `500 ERR_PAYMENT_INTERNAL` on `NoHeaderService` or a `PaymentFault`; `503 ERR_HEADER_SERVICE_UNAVAILABLE` with the quote kept, `retryable: true` and `Retry-After` on a server-side `Unverifiable`), **binds it permanently to the subject txid through PaymentPrefixStore** (`409 ERR_PAYMENT_REPLAYED` for the same transaction again, `400 ERR_INVALID_DERIVATION_PREFIX` for another), internalizes payment via `WorkerStorageClient::internalize_action()`, and **gates on a newly accepted result** (`409 ERR_PAYMENT_REPLAYED` naming the txid and the prefix otherwise, never a new challenge), then returns success
 
 Consumption ordering on the money path: prefix consumed **before** internalize; released (best-effort) only if internalize **errors** (so an honest client can retry the same payment); kept consumed on success or `accepted: false`.
 
@@ -347,7 +347,7 @@ HMAC-checks the derivation prefix and even calls `next()` when
   before any wallet call. Another txid gets 400 `ERR_INVALID_DERIVATION_PREFIX`,
   no fresh challenge, no internalize or refund. Held/served records refuse the
   same txid too. An internalize error releases only that txid's attempt; an
-  identical retry can re-take it once. `accepted: false` keeps the prefix held.
+  identical retry can re-take it once. A result not newly accepted keeps the prefix held.
   `process_payment` is removed; both storage entry points require a prefix store.
 
 Auth KV still has concurrent and cross-edge replay windows. Payment
@@ -400,7 +400,7 @@ Error variants and their codes (matching Express middleware):
 | `ServerMisconfigured` | 500 | `ERR_SERVER_MISCONFIGURED` | Payment |
 | `PaymentInternal(String)` | 500 | `ERR_PAYMENT_INTERNAL` | Payment |
 | `PaymentRequired { satoshis, derivation_prefix }` | 402 | `ERR_PAYMENT_REQUIRED` | Payment |
-| `MalformedPayment(String)` | 400 | `ERR_MALFORMED_PAYMENT` | Payment |
+| `MalformedPayment(String)` | 400 | `ERR_MALFORMED_PAYMENT` (description: the sentence it carries) | Payment |
 | `InvalidDerivationPrefix` | 400 | `ERR_INVALID_DERIVATION_PREFIX` | Payment |
 | `PaymentFailed(String)` | 400 | `ERR_PAYMENT_FAILED` | Payment |
 | `InvalidPayment(String)` | 400 | `ERR_INVALID_PAYMENT` | Payment |
@@ -416,11 +416,11 @@ Since 0.4.1 the three Auth variants never escape `process_auth*`: an authenticat
 |---|---|---|
 | 503 | `ERR_PAYMENT_UNAVAILABLE` | Claim-store fault; retryable, `Retry-After: 5`, quote and prefix kept, no fresh challenge |
 
-Three payment-path answers are rendered directly by `middleware/payment.rs` without an `AuthCloudflareError` variant: `500 ERR_SERVER_MISCONFIGURED` for the core's `NoHeaderService` or a `PaymentFault` (the `ServerFault` decision) and `503 ERR_HEADER_SERVICE_UNAVAILABLE` for a server-side `Unverifiable` (the `HeaderServiceUnavailable` decision: fail-closed, the quote kept, retry the same payment). A `PaymentPrefixStore` fault is `PrefixStoreUnavailable { detail }`, rendered as 503 `ERR_PAYMENT_UNAVAILABLE` with `retryable: true` and `Retry-After: 5`, quote and prefix kept, no fresh challenge. Both signed and unsigned paths use the same wire body; detail is logged only. A payer-side `Unverifiable` is the `InvalidPayment` decision's `400 ERR_INVALID_PAYMENT`, the quote kept.
+Every payment-door answer is rendered by `middleware/payment.rs` from one table (`wire_class`, `door_reply`), without an `AuthCloudflareError` variant: `500 ERR_PAYMENT_INTERNAL` for the core's `NoHeaderService` or a `PaymentFault` (the `ServerFault` decision) and `503 ERR_HEADER_SERVICE_UNAVAILABLE` with `retryable: true` and `Retry-After: 5` for a server-side `Unverifiable` (the `HeaderServiceUnavailable` decision: fail-closed, the quote kept, retry the same payment); a challenge that cannot be made is `503 ERR_PAYMENT_UNAVAILABLE` with `retryable: true` and `Retry-After: 5`. A `PaymentPrefixStore` fault is `PrefixStoreUnavailable { detail }`, rendered as 503 `ERR_PAYMENT_UNAVAILABLE` with `retryable: true` and `Retry-After: 5`, quote and prefix kept, no fresh challenge. Both signed and unsigned paths use the same wire body; detail is logged only. A payer-side `Unverifiable` is the `InvalidPayment` decision's `400 ERR_INVALID_PAYMENT`, the quote kept.
 
 Automatic `From` conversions: `bsv_sdk::Error` -> `SdkError`, `worker::Error` -> `KvError`, `serde_json::Error` -> `SerializationError`, `bsv_middleware_core::AuthError` -> the same-named variant, message intact (`InvalidAuthentication`, `Config` -> `ConfigError`, `Sdk` -> `SdkError`, `Serialization` -> `SerializationError`).
 
-Two wire-level codes are emitted directly as `ErrorResponse` bodies (no enum variant; not in the Express reference — hardening additions): `401 ERR_REPLAYED_REQUEST` (auth per-request nonce reuse; since 0.4.1 one of the `AuthRefusal` words, rendered by `refusal_response` with the rest) and `402 ERR_PAYMENT_FAILED` with fresh challenge headers (wallet returned `accepted: false`). The paying-output refusal (output 0 short or paying another key) is the reference's own `400 ERR_INVALID_PAYMENT`, emitted as a body with the quote kept: no challenge headers, the prefix not consumed (0.4.0; 0.3.8 answered 402 with a fresh challenge).
+Two wire-level codes are emitted directly as `ErrorResponse` bodies (no enum variant; not in the Express reference — hardening additions): `401 ERR_REPLAYED_REQUEST` (auth per-request nonce reuse; since 0.4.1 one of the `AuthRefusal` words, rendered by `refusal_response` with the rest) and `409 ERR_PAYMENT_REPLAYED` with `txid` and `derivationPrefix` (the wallet did not newly accept the payment; the reference's status and code). The paying-output refusal (output 0 short or paying another key) is the reference's own `400 ERR_INVALID_PAYMENT`, emitted as a body with the quote kept: no challenge headers, the prefix not consumed (0.4.0; 0.3.8 answered 402 with a fresh challenge).
 
 ## Cloudflare Configuration
 

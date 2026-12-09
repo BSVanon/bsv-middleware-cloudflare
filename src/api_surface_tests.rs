@@ -1,5 +1,5 @@
 //! The 0.3 public surface, pinned as call sites (0.4.0, the core extract):
-//! every item the fleet calls keeps its name, path and signature. These
+//! every item hosts call keeps its name, path and signature. These
 //! tests do nothing at run time beyond constructing values; their value is
 //! that they COMPILE: a renamed item, a moved path or a changed signature
 //! fails the build here before it fails an adopter's.
@@ -15,11 +15,11 @@ use crate::{
 
 const KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 
-/// The fleet's payment-verification gate, as written in the agents: the
+/// A host's payment-verification gate, as hosts write it: the
 /// URL form with `Some(url.as_str())`, the output form, the structural
 /// opt-out, the derived script, and the two-arm match on the error.
 #[tokio::test]
-async fn the_fleet_payment_verify_call_sites_compile_unchanged() {
+async fn the_payment_verify_call_sites_compile_unchanged() {
     let header_service: Result<String, PaymentVerifyError> =
         Err(PaymentVerifyError::NoHeaderService);
     let tx: Vec<u8> = vec![0u8; 16];
@@ -48,7 +48,7 @@ async fn the_fleet_payment_verify_call_sites_compile_unchanged() {
         (500, "ERR_SERVER_MISCONFIGURED")
     );
     // 0.4.0 added `Unverifiable` (refused: fail-closed); 0.5.0 gives it the
-    // core's reason and `is_server_side()`. The fleet's two-arm match above
+    // core's reason and `is_server_side()`. The two-arm match above
     // compiles unchanged because of its `_` arm, and that arm answers the
     // client's 400 for a header outage; the hosts' change is the three-arm
     // form below: 500 misconfigured, 503 the server's transient condition
@@ -232,4 +232,19 @@ fn the_session_binding_carries_the_three_fields() {
     let expected = SessionBinding::new("s", "02ab", Some("p".into()));
     assert_eq!(SessionBinding::from(&stored), expected);
     assert_eq!(SessionBinding::from(&session), expected);
+}
+
+/// An adapter release names its core exactly: a caret requirement lets a
+/// fresh resolution take a later core, on another line of bsv-rs.
+#[test]
+fn the_adapter_names_its_core_exactly() {
+    let manifest = include_str!("../Cargo.toml");
+    let core_lines: Vec<&str> = manifest
+        .lines()
+        .filter(|line| line.starts_with("bsv-middleware-core = "))
+        .collect();
+    assert_eq!(core_lines.len(), 2, "{core_lines:?}");
+    for line in core_lines {
+        assert!(line.contains("version = \"=0.5.0\""), "{line}");
+    }
 }

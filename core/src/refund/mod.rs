@@ -48,6 +48,9 @@ pub fn refund_locking_script(
             key_id: Some(brc29_key_id(derivation_prefix, derivation_suffix)),
             counterparty: Some(Counterparty::Other(client_pubkey)),
             for_self: Some(false),
+            privileged: None,
+            privileged_reason: None,
+            seek_permission: None,
         })
         .map_err(|e| KeyDerivationError(e.to_string()))?;
     let pubkey_bytes = hex::decode(&derived.public_key)

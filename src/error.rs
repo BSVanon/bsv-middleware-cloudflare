@@ -46,9 +46,10 @@ pub enum AuthCloudflareError {
         derivation_prefix: String,
     },
 
-    /// Payment data is malformed or cannot be parsed.
+    /// Payment data is malformed or cannot be parsed: the string is the
+    /// answer's sentence, what was wrong with the payment.
     /// Express: `ERR_MALFORMED_PAYMENT` / 400
-    #[error("The X-BSV-Payment header is not valid JSON.")]
+    #[error("{0}")]
     MalformedPayment(String),
 
     /// Derivation prefix is invalid or not recognized.
@@ -438,13 +439,11 @@ mod tests {
 
     #[test]
     fn test_malformed_payment_json_format() {
-        let json = AuthCloudflareError::MalformedPayment("bad json".into()).to_json();
+        let sentence = "The multipart body has no part named x-bsv-payment.";
+        let json = AuthCloudflareError::MalformedPayment(sentence.into()).to_json();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["code"], "ERR_MALFORMED_PAYMENT");
-        assert_eq!(
-            parsed["description"],
-            "The X-BSV-Payment header is not valid JSON."
-        );
+        assert_eq!(parsed["description"], sentence);
     }
 
     // ===========================================

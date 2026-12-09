@@ -71,7 +71,7 @@ pub trait SessionStorage {
     /// 1.2.3 / `@bsv/sdk` `Peer.processGeneralMessage`, and
     /// `@bsv/payment-express-middleware` 1.2.3 `verifyNonce`) performs **no**
     /// consumption tracking at all — this method is a deliberate hardening
-    /// divergence (security audit findings #30/#44).
+    /// divergence.
     ///
     /// Backends without an atomic primitive (Cloudflare KV) may implement
     /// this as read-then-write; see
@@ -137,7 +137,7 @@ pub use crate::middleware::session_lane::LaneRecord;
 /// [`PaymentNonceStore`](bsv_middleware_core::PaymentNonceStore): the
 /// trait's `try_consume_nonce` / `release_nonce`, with a storage fault as a
 /// [`StoreError`](bsv_middleware_core::StoreError). For code written against
-/// the core's traits (the fleet's own payment flows) over this crate's
+/// the core's traits (a host's own payment flows) over this crate's
 /// backends: `SessionNonceStore(&storage)`.
 pub struct SessionNonceStore<'a, S: ?Sized>(pub &'a S);
 
@@ -197,7 +197,7 @@ pub struct LaneVerdict {
 
 /// In-memory [`SessionStorage`] test double, shared by the trait-contract
 /// tests below and the payment middleware's executed money-path tests
-/// (`middleware::payment` — audit finding #62).
+/// (`middleware::payment`).
 ///
 /// `try_consume_nonce` here is genuinely atomic (single-threaded map
 /// insert), i.e. the semantics a Durable Object SQLite implementation

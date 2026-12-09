@@ -541,7 +541,7 @@ async fn authenticate<S: SessionStorage + ?Sized>(
 
     // The auth message from the headers and the body (a general message keeps
     // the body, still counted, for the handler)
-    let (auth_message, request_body, digest) =
+    let (auth_message, request_body, digests) =
         CloudflareTransport::message_from_body(&req, true, body)?;
 
     // The door's judgement of the general message (Request/Response-free,
@@ -554,7 +554,7 @@ async fn authenticate<S: SessionStorage + ?Sized>(
         session_storage,
         options,
         now_ms,
-        digest,
+        &digests,
     )
     .await?
     {
@@ -587,19 +587,18 @@ async fn authenticate<S: SessionStorage + ?Sized>(
 
 /// Judge a general message over the store: the session it names, its
 /// identity binding (NEW-1), its signature under the SESSION's identity, its
-/// per-request nonce (single-use, audit #30), then the liveness touch. Every
+/// per-request nonce (single-use), then the liveness touch. Every
 /// refusal is a value ([`AuthRefusal`], rendered 401 by the door); `Err` is a
 /// storage or SDK fault only. Free of `Request`, `Response` and the clock
 /// (`now_ms` is the caller's), so the whole path executes under native
-/// `cargo test` (as the payment path's `decide_payment` does, audit finding
-/// #62).
+/// `cargo test` (as the payment path's `decide_payment` does).
 async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
     wallet: &ProtoWallet,
     message: &AuthMessage,
     session_storage: &S,
     options: &AuthMiddlewareOptions,
     now_ms: u64,
-    digest: Option<[u8; 32]>,
+    digests: &[[u8; 32]],
 ) -> Result<GeneralJudgement> {
     use GeneralJudgement::Refused;
 
@@ -653,15 +652,25 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
 
     // Verify signature: `false` and the core's "not a message for this
     // session" (unsigned) are refusals; a fault below stays an `Err`.
-    let signature_valid = match digest {
-        Some(digest) => core_auth::verify_message_digest(
-            wallet,
-            message,
-            &SessionBinding::from(&session),
-            digest,
-        )
-        .map_err(AuthCloudflareError::from),
-        None => verify_message_signature(wallet, message, &session),
+    // With digests, each form the request's own headers give is tried in
+    // turn: the first that verifies is the request's; none, a refusal.
+    let signature_valid = if digests.is_empty() {
+        verify_message_signature(wallet, message, &session)
+    } else {
+        let mut valid = Ok(false);
+        for digest in digests {
+            valid = core_auth::verify_message_digest(
+                wallet,
+                message,
+                &SessionBinding::from(&session),
+                *digest,
+            )
+            .map_err(AuthCloudflareError::from);
+            if !matches!(valid, Ok(false)) {
+                break;
+            }
+        }
+        valid
     };
     match signature_valid {
         Ok(true) => {}
@@ -676,7 +685,7 @@ async fn judge_general_message_digest<S: SessionStorage + ?Sized>(
         Err(fault) => return Err(fault),
     }
 
-    // Replay protection (audit finding #30): consume the per-request
+    // Replay protection: consume the per-request
     // nonce so a byte-identical replay of a signed request is rejected.
     //
     // Reference behavior: the TS stack (@bsv/auth-express-middleware 1.2.3 →
@@ -823,15 +832,16 @@ pub fn sign_response(response: Response, session: &AuthSession) -> Result<Respon
 ///
 /// This is the recommended way to sign responses for authenticated clients.
 ///
-/// # Header filtering rules (matching SimplifiedFetchTransport)
+/// # Header filtering rules (bsv-rs's `signed_response_headers`)
 ///
 /// Only headers matching these rules are included in the signed payload:
-/// - Headers starting with `x-bsv-` (but NOT `x-bsv-auth-*`)
+/// - Headers starting with `x-bsv-` (but NOT `x-bsv-auth*`)
 /// - The `authorization` header
-/// - Sorted alphabetically by lowercase key
+/// - Names lower-cased, ordered as the reference's `localeCompare` orders them
 ///
 /// All `extra_headers` are included in the HTTP response regardless of
-/// whether they are signed.
+/// whether they are signed. A signed name given twice (in any case) is an
+/// `Err`: the response would carry one of them, and no client reads it.
 ///
 /// # Arguments
 /// * `data` - The response body to serialize as JSON
@@ -852,7 +862,7 @@ pub fn sign_json_response<T: Serialize>(
         .map_err(|e| AuthCloudflareError::SerializationError(e.to_string()))?;
 
     // Step 2: Filter extra_headers to signable ones
-    let signable_headers = filter_signable_headers(extra_headers);
+    let signable_headers = filter_signable_headers(extra_headers)?;
 
     // Step 3: Build response payload with actual body bytes
     let response_data = HttpResponseData {
@@ -899,15 +909,12 @@ pub fn sign_json_response<T: Serialize>(
     Ok(add_cors_headers(response))
 }
 
-/// Filters headers to only those that are signed in the response payload.
-///
-/// Rules (matching SimplifiedFetchTransport):
-/// - Include: headers starting with `x-bsv-` (but NOT `x-bsv-auth-*`)
-/// - Include: `authorization` header
-/// - Exclude: all `x-bsv-auth-*` headers
-/// - Sort: alphabetically by lowercase key
-fn filter_signable_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    signable_response_headers(headers)
+/// Filters headers to only those that are signed in the response payload:
+/// bsv-rs's list (`signable_response_headers`), every `x-bsv-*` header but
+/// `x-bsv-auth*`, and `authorization`, ordered by name as the reference
+/// orders them; a signed name given twice is an `Err`.
+fn filter_signable_headers(headers: &[(String, String)]) -> Result<Vec<(String, String)>> {
+    Ok(signable_response_headers(headers)?)
 }
 
 /// Handle a handshake request to /.well-known/auth
@@ -1362,6 +1369,71 @@ pub fn add_lane_cors_headers(response: Response) -> Response {
     response
 }
 
+/// What the door makes of a certificate response before it answers.
+#[derive(Debug)]
+enum CertificateJudgement {
+    /// The message carries no certificates: 400.
+    NoCertificates,
+    /// The signature over the session verifies and, where the door requests
+    /// certificates, they are valid against the requested set.
+    Received {
+        peer: String,
+        certificates: Vec<bsv_sdk::auth::certificates::VerifiableCertificate>,
+        session: StoredSession,
+    },
+}
+
+/// The session, the message's signature over it and, where the door
+/// requests certificates, their validity: an `Err` the door answers 401.
+async fn judge_certificate_response<S: SessionStorage + ?Sized>(
+    message: &AuthMessage,
+    wallet: &ProtoWallet,
+    session_storage: &S,
+    options: &AuthMiddlewareOptions,
+) -> Result<CertificateJudgement> {
+    let peer_identity_key = message.identity_key.to_hex();
+
+    // Find existing session
+    let session = session_storage
+        .get_session_by_identity(&peer_identity_key)
+        .await?
+        .ok_or_else(|| AuthCloudflareError::SessionNotFound(peer_identity_key.clone()))?;
+
+    // Verify signature
+    let is_valid = verify_message_signature(wallet, message, &session)?;
+    if !is_valid {
+        return Err(AuthCloudflareError::InvalidAuthentication(
+            "Invalid certificate response signature".into(),
+        ));
+    }
+
+    let Some(ref certs) = message.certificates else {
+        return Ok(CertificateJudgement::NoCertificates);
+    };
+    // Validate certificates if we have requirements
+    if options.certificates_to_request.is_some() {
+        // Use SDK's certificate validation
+        bsv_sdk::auth::utils::validate_certificates(
+            wallet,
+            message,
+            options.certificates_to_request.as_ref(),
+            Some(ORIGINATOR),
+        )
+        .await
+        .map_err(|e| {
+            AuthCloudflareError::InvalidAuthentication(format!(
+                "Certificate validation failed: {}",
+                e
+            ))
+        })?;
+    }
+    Ok(CertificateJudgement::Received {
+        peer: peer_identity_key,
+        certificates: certs.clone(),
+        session,
+    })
+}
+
 /// Handle a CertificateResponse message.
 ///
 /// Matches Peer's `process_certificate_response`:
@@ -1375,54 +1447,27 @@ async fn handle_certificate_response<S: SessionStorage + ?Sized>(
     session_storage: &S,
     options: &AuthMiddlewareOptions,
 ) -> Result<AuthResult> {
-    let peer_identity_key = message.identity_key.to_hex();
+    let (peer_identity_key, certs, session) =
+        match judge_certificate_response(&message, wallet, session_storage, options).await? {
+            CertificateJudgement::Received {
+                peer,
+                certificates,
+                session,
+            } => (peer, certificates, session),
+            CertificateJudgement::NoCertificates => {
+                // Express: responds with 400 { status: 'No certificates provided' }
+                let response = Response::from_json(&serde_json::json!({
+                    "status": "No certificates provided"
+                }))
+                .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
+                .with_status(400);
+                return Ok(AuthResult::Response(add_cors_headers(response)));
+            }
+        };
 
-    // Find existing session
-    let session = session_storage
-        .get_session_by_identity(&peer_identity_key)
-        .await?
-        .ok_or_else(|| AuthCloudflareError::SessionNotFound(peer_identity_key.clone()))?;
-
-    // Verify signature
-    let is_valid = verify_message_signature(wallet, &message, &session)?;
-    if !is_valid {
-        return Err(AuthCloudflareError::InvalidAuthentication(
-            "Invalid certificate response signature".into(),
-        ));
-    }
-
-    // Validate certificates if we have requirements
-    if let Some(ref certs) = message.certificates {
-        // Verify certificates match our requirements
-        if let Some(ref _requested) = options.certificates_to_request {
-            // Use SDK's certificate validation
-            bsv_sdk::auth::utils::validate_certificates(
-                wallet,
-                &message,
-                options.certificates_to_request.as_ref(),
-                ORIGINATOR,
-            )
-            .await
-            .map_err(|e| {
-                AuthCloudflareError::InvalidAuthentication(format!(
-                    "Certificate validation failed: {}",
-                    e
-                ))
-            })?;
-        }
-
-        // Call callback if provided
-        if let Some(ref callback) = options.on_certificates_received {
-            callback(peer_identity_key.clone(), certs.clone());
-        }
-    } else {
-        // Express: responds with 400 { status: 'No certificates provided' }
-        let response = Response::from_json(&serde_json::json!({
-            "status": "No certificates provided"
-        }))
-        .map_err(|e| AuthCloudflareError::TransportError(e.to_string()))?
-        .with_status(400);
-        return Ok(AuthResult::Response(add_cors_headers(response)));
+    // Call callback if provided
+    if let Some(ref callback) = options.on_certificates_received {
+        callback(peer_identity_key.clone(), certs);
     }
 
     // Update session
@@ -1470,9 +1515,14 @@ async fn handle_certificate_request<S: SessionStorage + ?Sized>(
     // Get requested certificates from our wallet
     let certificates = if let Some(ref requested) = message.requested_certificates {
         let peer_key = bsv_sdk::primitives::PublicKey::from_hex(&peer_identity_key)?;
-        bsv_sdk::auth::utils::get_verifiable_certificates(wallet, requested, &peer_key, ORIGINATOR)
-            .await
-            .unwrap_or_default()
+        bsv_sdk::auth::utils::get_verifiable_certificates(
+            wallet,
+            requested,
+            &peer_key,
+            Some(ORIGINATOR),
+        )
+        .await
+        .unwrap_or_default()
     } else {
         vec![]
     };
@@ -1577,7 +1627,7 @@ mod tests {
         options: &AuthMiddlewareOptions,
         now_ms: u64,
     ) -> Result<GeneralJudgement> {
-        judge_general_message_digest(wallet, message, session_storage, options, now_ms, None).await
+        judge_general_message_digest(wallet, message, session_storage, options, now_ms, &[]).await
     }
 
     use super::*;
@@ -1600,7 +1650,7 @@ mod tests {
 
     /// A random per-message nonce (`bsv_middleware_core::auth::generate_random_nonce`).
     fn generate_random_nonce() -> String {
-        core_auth::generate_random_nonce()
+        core_auth::generate_random_nonce().unwrap()
     }
 
     // Helper to create a test wallet
@@ -2028,7 +2078,7 @@ mod tests {
                 "nonce123".to_string(),
             ),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 3);
         // Should be sorted alphabetically
         assert_eq!(result[0].0, "x-bsv-payment-derivation-prefix");
@@ -2043,7 +2093,7 @@ mod tests {
             ("x-bsv-auth-identity-key".to_string(), "02abc".to_string()),
             ("x-bsv-payment-version".to_string(), "1.0".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "x-bsv-payment-version");
     }
@@ -2054,7 +2104,7 @@ mod tests {
             ("Authorization".to_string(), "Bearer token".to_string()),
             ("content-type".to_string(), "application/json".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "authorization");
         assert_eq!(result[0].1, "Bearer token");
@@ -2063,7 +2113,7 @@ mod tests {
     #[test]
     fn test_filter_signable_headers_lowercases_keys() {
         let headers = vec![("X-BSV-Payment-Version".to_string(), "1.0".to_string())];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "x-bsv-payment-version");
     }
@@ -2075,7 +2125,7 @@ mod tests {
             ("x-bsv-a-header".to_string(), "a".to_string()),
             ("x-bsv-m-header".to_string(), "m".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].0, "x-bsv-a-header");
         assert_eq!(result[1].0, "x-bsv-m-header");
@@ -2089,7 +2139,7 @@ mod tests {
             ("cache-control".to_string(), "no-cache".to_string()),
             ("x-custom-header".to_string(), "value".to_string()),
         ];
-        let result = filter_signable_headers(&headers);
+        let result = filter_signable_headers(&headers).unwrap();
         assert_eq!(result.len(), 0);
     }
 
@@ -2637,22 +2687,943 @@ mod tests {
         message.payload = None;
         let wallet = test_wallet(SERVER_KEY_HEX);
         let answer =
-            judge_general_message_digest(&wallet, &message, &store, &door(), NOW_MS, Some(digest))
+            judge_general_message_digest(&wallet, &message, &store, &door(), NOW_MS, &[digest])
                 .await
                 .unwrap();
         assert!(matches!(answer, GeneralJudgement::Accepted(_)));
         let replay =
-            judge_general_message_digest(&wallet, &message, &store, &door(), NOW_MS, Some(digest))
+            judge_general_message_digest(&wallet, &message, &store, &door(), NOW_MS, &[digest])
                 .await;
         assert!(matches!(refused(replay), AuthRefusal::Replayed));
         let clean = store_with(session_for(CLIENT_KEY_HEX, true)).await;
         let mut bad = digest;
         bad[0] ^= 1;
         let answer =
-            judge_general_message_digest(&wallet, &message, &clean, &door(), NOW_MS, Some(bad))
-                .await;
+            judge_general_message_digest(&wallet, &message, &clean, &door(), NOW_MS, &[bad]).await;
         assert!(matches!(refused(answer), AuthRefusal::InvalidSignature(_)));
         assert_eq!(clean.consumed_count(), 0);
+    }
+
+    /// A client session nonce of 32 bytes (the form clients in use send) and
+    /// of 48 bytes (the canonical form the reference's clients write): the
+    /// door's handshake takes both. Its answer echoes the client's nonce and
+    /// is signed for it, and the door's signed answers to the client's
+    /// requests verify under it.
+    #[tokio::test]
+    async fn a_32_byte_and_a_48_byte_client_session_nonce_are_both_taken() {
+        use bsv_sdk::primitives::to_base64;
+        let server = test_wallet(SERVER_KEY_HEX);
+        let client = test_wallet(CLIENT_KEY_HEX);
+        for len in [32usize, 48] {
+            let client_nonce = to_base64(&vec![7u8; len]);
+            let session_nonce = core_auth::create_session_nonce(&server, ORIGINATOR)
+                .await
+                .unwrap();
+            let at_the_door = SessionBinding::new(
+                session_nonce.clone(),
+                test_key(CLIENT_KEY_HEX).to_hex(),
+                Some(client_nonce.clone()),
+            );
+            let response = core_auth::build_initial_response(&server, &at_the_door, None).unwrap();
+            assert_eq!(response.your_nonce.as_deref(), Some(client_nonce.as_str()));
+            let at_the_client = SessionBinding::new(
+                client_nonce.clone(),
+                test_key(SERVER_KEY_HEX).to_hex(),
+                Some(session_nonce.clone()),
+            );
+            assert!(
+                core_auth::verify_message_signature(&client, &response, &at_the_client).unwrap(),
+                "{len}-byte client nonce: the initial response"
+            );
+            let answer =
+                core_auth::sign_general_message(&server, &at_the_door, b"ok".to_vec()).unwrap();
+            assert!(
+                core_auth::verify_message_signature(&client, &answer, &at_the_client).unwrap(),
+                "{len}-byte client nonce: a signed answer"
+            );
+        }
+        // The door's handshake reads the client's nonce as it came: no
+        // length is asked of it.
+        let src = include_str!("auth.rs");
+        let intake = &src[src.find("async fn handle_initial_request<").unwrap()..];
+        let intake = &intake[..intake.find("\n}\n").unwrap()];
+        assert!(intake
+            .contains("let peer_nonce = message.initial_nonce.clone().or(message.nonce.clone());"));
+        assert!(!intake.contains(".len()"));
+    }
+
+    // ===========================================
+    // 0.8.0: the content type a client signs: a multipart value whole, or its
+    // media type alone
+    // ===========================================
+
+    /// This door's side of bsv-rs's `AuthFetch`: the handshake answered by
+    /// the core (the server's session kept as the door stores it), and each
+    /// general message kept as the client signed it, unanswered.
+    #[derive(Clone, Default)]
+    struct DoorTransport(std::sync::Arc<std::sync::Mutex<DoorState>>);
+
+    #[derive(Default)]
+    struct DoorState {
+        callback: Option<std::sync::Arc<Box<bsv_sdk::auth::transports::TransportCallback>>>,
+        session: Option<StoredSession>,
+        general: Option<AuthMessage>,
+    }
+
+    #[async_trait::async_trait]
+    impl bsv_sdk::auth::transports::Transport for DoorTransport {
+        async fn send(&self, message: &AuthMessage) -> bsv_sdk::Result<()> {
+            if message.message_type != MessageType::InitialRequest {
+                self.0.lock().unwrap().general = Some(message.clone());
+                return Ok(());
+            }
+            let wallet = test_wallet(SERVER_KEY_HEX);
+            let session_nonce = core_auth::create_session_nonce(&wallet, ORIGINATOR)
+                .await
+                .unwrap();
+            let binding = SessionBinding {
+                session_nonce: session_nonce.clone(),
+                peer_identity_key: message.identity_key.to_hex(),
+                peer_nonce: message.initial_nonce.clone(),
+            };
+            let response = core_auth::build_initial_response(&wallet, &binding, None).unwrap();
+            let callback = {
+                let mut state = self.0.lock().unwrap();
+                state.session = Some(StoredSession {
+                    session_nonce,
+                    peer_identity_key: binding.peer_identity_key.clone(),
+                    peer_nonce: binding.peer_nonce.clone(),
+                    is_authenticated: true,
+                    certificates_required: false,
+                    certificates_validated: false,
+                    created_at: 0,
+                    last_update: 0,
+                });
+                state.callback.clone().expect("the peer listens")
+            };
+            callback(response).await
+        }
+        fn set_callback(&self, callback: Box<bsv_sdk::auth::transports::TransportCallback>) {
+            self.0.lock().unwrap().callback = Some(std::sync::Arc::new(callback));
+        }
+        fn clear_callback(&self) {}
+    }
+
+    /// A `POST /protected` with `content_type` and `body`, signed by bsv-rs's
+    /// own `AuthFetch` over the door's handshake: the general message as it
+    /// left the client (its payload set aside) and the server's session.
+    async fn signed_by_auth_fetch(
+        content_type: &str,
+        body: &[u8],
+    ) -> (AuthMessage, [u8; 32], StoredSession) {
+        signed_by_auth_fetch_with(&[("Content-Type", content_type)], body).await
+    }
+
+    /// As [`signed_by_auth_fetch`], the request carrying `headers`.
+    async fn signed_by_auth_fetch_with(
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (AuthMessage, [u8; 32], StoredSession) {
+        let door = DoorTransport::default();
+        let factory = door.clone();
+        let client = bsv_sdk::auth::AuthFetch::with_transport_factory(
+            test_wallet(CLIENT_KEY_HEX),
+            None,
+            None,
+            move |_origin: &str| factory.clone(),
+        )
+        .with_response_timeout_ms(300);
+        let options = bsv_sdk::auth::AuthFetchOptions::default()
+            .with_method(Some("POST".into()))
+            .with_headers(
+                headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string())),
+            )
+            .with_body(Some(body.to_vec()));
+        // No general answer is sent: the client gives up after its timeout.
+        let _ = client.fetch("https://door.test/protected", options).await;
+        let state = door.0.lock().unwrap();
+        let mut message = state.general.clone().expect("the general message");
+        let payload = message.payload.take().expect("the signed frame");
+        let request_id: [u8; 32] = payload[..32].try_into().unwrap();
+        (
+            message,
+            request_id,
+            state.session.clone().expect("the session"),
+        )
+    }
+
+    /// The door's judgement of `message` against the request the door
+    /// receives: `POST /protected` with the content type `content_type`.
+    async fn judged_at_the_door(
+        message: &AuthMessage,
+        request_id: &[u8; 32],
+        session: StoredSession,
+        content_type: &str,
+        body: &[u8],
+    ) -> GeneralJudgement {
+        judged_at_the_door_with(
+            message,
+            request_id,
+            session,
+            &[("Content-Type", content_type)],
+            body,
+        )
+        .await
+    }
+
+    /// As [`judged_at_the_door`], the request the door receives carrying
+    /// `headers`.
+    async fn judged_at_the_door_with(
+        message: &AuthMessage,
+        request_id: &[u8; 32],
+        session: StoredSession,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> GeneralJudgement {
+        let digests = CloudflareTransport::request_digests(
+            request_id,
+            "POST",
+            "/protected",
+            "",
+            headers.iter().copied(),
+            body,
+        )
+        .unwrap();
+        let store = store_with(session).await;
+        judge_general_message_digest(
+            &test_wallet(SERVER_KEY_HEX),
+            message,
+            &store,
+            &door(),
+            NOW_MS,
+            &digests,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_multipart_request_signed_whole_by_bsv_rs_auth_fetch_authenticates() {
+        let body = b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n";
+        for content_type in [
+            "multipart/form-data; boundary=XyZb0undary",
+            "application/json",
+            "application/json; charset=utf-8",
+        ] {
+            let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+            let judged =
+                judged_at_the_door(&message, &request_id, session, content_type, body).await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{content_type}: {judged:?}"
+            );
+        }
+        // The boundary is signed: the same message with another boundary on
+        // the request is refused.
+        let content_type = "multipart/form-data; boundary=XyZb0undary";
+        let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+        let judged = judged_at_the_door(
+            &message,
+            &request_id,
+            session,
+            "multipart/form-data; boundary=OtherB0undary",
+            body,
+        )
+        .await;
+        assert!(
+            matches!(
+                judged,
+                GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
+            ),
+            "{judged:?}"
+        );
+    }
+
+    /// A signature that does not verify over a live session of the identity
+    /// the message names, or no signature at all, is refused unsigned, as
+    /// every auth refusal is: 401 `ERR_INVALID_AUTH`, the reason as the
+    /// description. Here a multipart request whose boundary changed after
+    /// its client signed the content type whole.
+    #[tokio::test]
+    async fn a_signature_that_fails_over_a_live_session_is_refused_unsigned() {
+        let body = b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n";
+        let signed = "multipart/form-data; boundary=XyZb0undary";
+        let (message, request_id, session) = signed_by_auth_fetch(signed, body).await;
+        let judged = judged_at_the_door(
+            &message,
+            &request_id,
+            session,
+            "multipart/form-data; boundary=Changed",
+            body,
+        )
+        .await;
+        match judged {
+            GeneralJudgement::Refused(refusal) => {
+                assert_eq!(
+                    refusal,
+                    AuthRefusal::InvalidSignature("Invalid message signature".into())
+                );
+                assert_eq!(refusal.code(), "ERR_INVALID_AUTH");
+                assert_eq!(refusal.description(), "Invalid message signature");
+            }
+            other => panic!("refused unsigned: {other:?}"),
+        }
+        let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
+        let mut unsigned = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "unsigned-nonce");
+        unsigned.signature = None;
+        match judge(&store, &unsigned).await {
+            Ok(GeneralJudgement::Refused(refusal)) => {
+                assert_eq!(
+                    refusal,
+                    AuthRefusal::InvalidSignature("Message not signed".into())
+                );
+                assert_eq!(refusal.code(), "ERR_INVALID_AUTH");
+            }
+            other => panic!("a missing signature is refused unsigned: {other:?}"),
+        }
+    }
+
+    /// A request header whose name begins `content-type` beyond the exact
+    /// name is signed as bsv-rs 0.9.5's `signed_request_headers` lists it:
+    /// beside the content type, as its own entry. A request bsv-rs's
+    /// `AuthFetch` signed with `Content-Type-Options` authenticates; the
+    /// same header added to a request whose client signed the content type
+    /// alone is refused. A row of `docs/REFERENCE-DIFFERENCES.md`.
+    #[tokio::test]
+    async fn a_header_whose_name_begins_content_type_is_signed_as_bsv_rs_lists_it() {
+        let with_options = [
+            ("Content-Type", "application/json"),
+            ("Content-Type-Options", "nosniff"),
+        ];
+        let (message, request_id, session) = signed_by_auth_fetch_with(&with_options, b"{}").await;
+        let judged =
+            judged_at_the_door_with(&message, &request_id, session, &with_options, b"{}").await;
+        assert!(
+            matches!(judged, GeneralJudgement::Accepted(_)),
+            "signed with it: {judged:?}"
+        );
+        let (message, request_id, session) = signed_by_auth_fetch("application/json", b"{}").await;
+        let judged =
+            judged_at_the_door_with(&message, &request_id, session, &with_options, b"{}").await;
+        assert!(
+            matches!(
+                judged,
+                GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
+            ),
+            "signed without it: {judged:?}"
+        );
+    }
+
+    /// The door reads a request's signed headers as bsv-rs's `AuthFetch`
+    /// lists them (bsv-rs's `signed_request_headers`): names whose order
+    /// under the reference's `localeCompare` is not their byte order.
+    #[tokio::test]
+    async fn a_request_signed_by_bsv_rs_auth_fetch_with_names_in_its_order_authenticates() {
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("x-bsv-a-b", "1"),
+            ("x-bsv-a_b", "2"),
+            ("x-bsv-a.b", "3"),
+        ];
+        let (message, request_id, session) = signed_by_auth_fetch_with(&headers, b"{}").await;
+        let judged = judged_at_the_door_with(&message, &request_id, session, &headers, b"{}").await;
+        assert!(
+            matches!(judged, GeneralJudgement::Accepted(_)),
+            "{judged:?}"
+        );
+    }
+
+    /// A paid `POST` of a multipart body sent by bsv-rs's own `AuthFetch`,
+    /// as its paid retry sends it (the payment in the `x-bsv-payment`
+    /// header, the request's body unchanged): the request as it left the
+    /// client, read back from its signed frame, and read by the payment
+    /// door. The door takes the header's payment and hands the request's
+    /// multipart on byte for byte, its content type whole.
+    #[tokio::test]
+    async fn a_paid_multipart_request_from_bsv_rs_auth_fetch_reaches_the_host_intact() {
+        let content_type = "multipart/form-data; boundary=XyZb0undary";
+        let body = b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n";
+        let payment =
+            r#"{"derivationPrefix":"cA==","derivationSuffix":"cw==","transaction":"AQID"}"#;
+        let door = DoorTransport::default();
+        let factory = door.clone();
+        let client = bsv_sdk::auth::AuthFetch::with_transport_factory(
+            test_wallet(CLIENT_KEY_HEX),
+            None,
+            None,
+            move |_origin: &str| factory.clone(),
+        )
+        .with_response_timeout_ms(300);
+        let options = bsv_sdk::auth::AuthFetchOptions::default()
+            .with_method(Some("POST".into()))
+            .with_headers([
+                ("Content-Type".to_string(), content_type.to_string()),
+                ("x-bsv-payment".to_string(), payment.to_string()),
+            ])
+            .with_body(Some(body.to_vec()));
+        let _ = client.fetch("https://door.test/protected", options).await;
+        let sent = {
+            let state = door.0.lock().unwrap();
+            let message = state.general.clone().expect("the general message");
+            bsv_sdk::auth::transports::HttpRequest::from_payload(
+                message.payload.as_deref().expect("the signed frame"),
+            )
+            .unwrap()
+        };
+        let header = |name: &str| {
+            sent.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(header("x-bsv-payment").as_deref(), Some(payment));
+        let (input, request) = crate::middleware::payment::read_payment_input(
+            header("content-type"),
+            header("x-bsv-payment"),
+            sent.body.clone(),
+        );
+        assert!(
+            matches!(&input, crate::middleware::payment::PaymentInput::Json(json) if json == payment),
+            "{input:?}"
+        );
+        assert_eq!(request.body, body);
+        assert_eq!(request.content_type.as_deref(), Some(content_type));
+    }
+
+    /// A certificate of the client's identity revealing one field to the
+    /// server, its keyring entry `keyring` (the field key wrapped to the
+    /// server when `None`), signed by the certifier.
+    fn client_certificate(
+        keyring: Option<String>,
+    ) -> bsv_sdk::auth::certificates::VerifiableCertificate {
+        use bsv_sdk::auth::certificates::{
+            Certificate, VerifiableCertificate, CERTIFICATE_FIELD_ENCRYPTION_PROTOCOL,
+        };
+        use bsv_sdk::primitives::{to_base64, SymmetricKey};
+        use bsv_sdk::wallet::{Counterparty, KeyDeriver, Protocol, SecurityLevel};
+        let (subject, verifier, certifier) = (
+            PrivateKey::from_hex(CLIENT_KEY_HEX).unwrap(),
+            PrivateKey::from_hex(SERVER_KEY_HEX).unwrap(),
+            PrivateKey::from_hex(OTHER_KEY_HEX).unwrap(),
+        );
+        let mut cert = Certificate::new(
+            [1; 32],
+            [2; 32],
+            subject.public_key(),
+            certifier.public_key(),
+        );
+        cert.set_revocation_outpoint(Some(bsv_sdk::wallet::types::Outpoint::new(
+            bsv_sdk::Txid::from_display_bytes([0; 32]),
+            0,
+        )));
+        let field_key = SymmetricKey::from_bytes(&[7; 32]).unwrap();
+        let ciphertext = field_key.encrypt_with_iv(&[17; 32], b"alice").unwrap();
+        cert.set_field("name", to_base64(&ciphertext));
+        cert.set_field("email", to_base64(&[5; 48]));
+        let key_id =
+            Certificate::get_field_encryption_key_id_verifiable("name", &cert.serial_number);
+        let wrapping_key = KeyDeriver::new(Some(subject))
+            .derive_symmetric_key(
+                &Protocol::new(
+                    SecurityLevel::Counterparty,
+                    CERTIFICATE_FIELD_ENCRYPTION_PROTOCOL,
+                ),
+                &key_id,
+                &Counterparty::Other(verifier.public_key()),
+            )
+            .unwrap();
+        let wrapped = wrapping_key
+            .encrypt_with_iv(&[27; 32], field_key.as_bytes())
+            .unwrap();
+        cert.sign(&certifier).unwrap();
+        VerifiableCertificate::new(
+            cert,
+            [(
+                "name".to_string(),
+                keyring.unwrap_or_else(|| to_base64(&wrapped)),
+            )],
+        )
+    }
+
+    /// The certificate response a bsv-rs 0.9.5 `Peer` sends this door over
+    /// its session, as the JSON text that reaches the door.
+    async fn certificate_response_from_a_peer(
+        cert: bsv_sdk::auth::certificates::VerifiableCertificate,
+    ) -> String {
+        use bsv_sdk::auth::{Peer, PeerOptions, PeerSession, SessionManager};
+        let door_transport = DoorTransport::default();
+        let mut sessions = SessionManager::new();
+        let mut session = PeerSession::with_nonce(CLIENT_HANDSHAKE_NONCE.to_string());
+        session.is_authenticated = true;
+        session.peer_nonce = Some(SERVER_SESSION_NONCE.to_string());
+        session.peer_identity_key = Some(test_key(SERVER_KEY_HEX));
+        sessions.add_session(session).unwrap();
+        let peer = Peer::new(
+            PeerOptions::new(test_wallet(CLIENT_KEY_HEX), door_transport.clone())
+                .with_session_manager(Some(sessions))
+                .with_auto_persist_last_session(false),
+        );
+        peer.send_certificate_response(&test_key(SERVER_KEY_HEX).to_hex(), vec![cert])
+            .await
+            .unwrap();
+        let sent = door_transport.0.lock().unwrap().general.clone();
+        serde_json::to_string(&sent.expect("the certificate response")).unwrap()
+    }
+
+    /// The door's reading of a certificate response's text, as the
+    /// handshake route reads it, for a door that requests the certifier's
+    /// certificate type with its field `name`.
+    async fn door_reads_certificate_response(text: &str) -> Result<CertificateJudgement> {
+        let message: AuthMessage = serde_json::from_str(text).map_err(|e| {
+            AuthCloudflareError::InvalidAuthentication(format!("Invalid auth message: {e}"))
+        })?;
+        let mut requested = RequestedCertificateSet::new();
+        requested.add_certifier(test_key(OTHER_KEY_HEX).to_hex());
+        requested.add_type(
+            client_certificate(None).certificate.type_base64(),
+            vec!["name".to_string()],
+        );
+        let options = AuthMiddlewareOptions {
+            certificates_to_request: Some(requested),
+            ..door()
+        };
+        let store = store_with(session_for(CLIENT_KEY_HEX, true)).await;
+        judge_certificate_response(&message, &test_wallet(SERVER_KEY_HEX), &store, &options).await
+    }
+
+    /// A certificate response a bsv-rs 0.9.5 `Peer` sends (the reference's
+    /// JSON form, the certificate signed under the certifier's BRC-52 key,
+    /// the keyring in canonical base64, the message signed over the
+    /// certificates' JSON text) is taken, and so is the same with the
+    /// certificate's own members in another order (the signed text restores
+    /// the certificate's layout, as the reference's `Peer` does); the same
+    /// with its fields in another order, in the 0.8 line's form, or with a
+    /// keyring entry in non-canonical base64, is refused as the door's 401.
+    #[tokio::test]
+    async fn a_certificate_response_from_a_bsv_rs_peer_is_taken_and_its_other_forms_refused() {
+        let text = certificate_response_from_a_peer(client_certificate(None)).await;
+        match door_reads_certificate_response(&text).await.unwrap() {
+            CertificateJudgement::Received { certificates, .. } => {
+                assert_eq!(certificates.len(), 1)
+            }
+            other => panic!("{other:?}"),
+        }
+        let refused = |case: &str, answer: Result<CertificateJudgement>| {
+            assert!(
+                matches!(answer, Err(AuthCloudflareError::InvalidAuthentication(_))),
+                "{case}: {answer:?}"
+            )
+        };
+        // The certificate's own members in another order are the same
+        // certificate: the signed text restores its class layout, as the
+        // reference's `Peer` signs it.
+        let (a, b) = ("\"serialNumber\":", "\"subject\":");
+        let (i, j) = (text.find(a).unwrap(), text.find(b).unwrap());
+        let serial_end = i + text[i..].find(',').unwrap() + 1;
+        let subject_end = j + text[j..].find(',').unwrap() + 1;
+        assert_eq!(serial_end, j, "serialNumber is written just before subject");
+        let members = format!(
+            "{}{}{}{}",
+            &text[..i],
+            &text[j..subject_end],
+            &text[i..serial_end],
+            &text[subject_end..]
+        );
+        assert_ne!(members, text);
+        assert!(matches!(
+            door_reads_certificate_response(&members).await,
+            Ok(CertificateJudgement::Received { .. })
+        ));
+        // The certificate's fields in another order are another signed text.
+        let open = text.find("\"fields\":{").unwrap() + "\"fields\":{".len();
+        let close = open + text[open..].find('}').unwrap();
+        let entries: Vec<&str> = text[open..close].split(',').collect();
+        assert_eq!(entries.len(), 2, "{}", &text[open..close]);
+        let reordered = format!(
+            "{}{},{}{}",
+            &text[..open],
+            entries[1],
+            entries[0],
+            &text[close..]
+        );
+        refused(
+            "fields reordered",
+            door_reads_certificate_response(&reordered).await,
+        );
+        // The 0.8 line's member name for the certificate's type.
+        refused(
+            "0.8 form",
+            door_reads_certificate_response(&text.replacen("\"type\":", "\"certType\":", 1)).await,
+        );
+        // A keyring entry whose last character carries pad bits.
+        let canonical = client_certificate(None).keyring["name"].clone();
+        assert!(canonical.ends_with('=') && !canonical.ends_with("=="));
+        let last = canonical.len() - 2;
+        let mut noncanonical = canonical.clone().into_bytes();
+        noncanonical[last] = match noncanonical[last] {
+            b'A' => b'B',
+            c => c + 1,
+        };
+        let noncanonical = String::from_utf8(noncanonical).unwrap();
+        // The same bytes to a decoder that ignores the pad bits.
+        let lenient = {
+            use base64::engine::{general_purpose::GeneralPurposeConfig, GeneralPurpose};
+            GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+            )
+        };
+        use base64::Engine;
+        assert_ne!(noncanonical, canonical);
+        assert_eq!(
+            lenient.decode(&noncanonical).unwrap(),
+            lenient.decode(&canonical).unwrap()
+        );
+        let text = certificate_response_from_a_peer(client_certificate(Some(noncanonical))).await;
+        refused(
+            "noncanonical keyring",
+            door_reads_certificate_response(&text).await,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multipart_request_signed_by_its_media_type_alone_authenticates() {
+        // A client that signs a multipart content type by its media type
+        // alone (the form every content type was signed in before the
+        // reference bound the boundary): the door reads it too.
+        let body = b"--b\r\n\r\n1\r\n--b--\r\n";
+        let request_id = [9u8; 32];
+        let mut message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, "media-type-nonce");
+        message.payload = Some(bsv_middleware_core::brc104::build_request_payload(
+            &request_id,
+            "POST",
+            "/protected",
+            "",
+            &[(
+                "content-type".to_string(),
+                "multipart/form-data".to_string(),
+            )],
+            body,
+        ));
+        let signer_view = StoredSession {
+            session_nonce: CLIENT_HANDSHAKE_NONCE.to_string(),
+            peer_identity_key: test_key(SERVER_KEY_HEX).to_hex(),
+            peer_nonce: Some(SERVER_SESSION_NONCE.to_string()),
+            ..session_for(CLIENT_KEY_HEX, true)
+        };
+        sign_message(&test_wallet(CLIENT_KEY_HEX), &mut message, &signer_view).unwrap();
+        message.payload = None;
+        let judged = judged_at_the_door(
+            &message,
+            &request_id,
+            session_for(CLIENT_KEY_HEX, true),
+            "multipart/form-data; boundary=b",
+            body,
+        )
+        .await;
+        assert!(
+            matches!(judged, GeneralJudgement::Accepted(_)),
+            "{judged:?}"
+        );
+    }
+
+    /// A general message over `body` whose client signed the content type
+    /// `multipart/form-data` by its media type alone, its payload set aside.
+    fn signed_by_media_type_alone(request_id: &[u8; 32], nonce: &str, body: &[u8]) -> AuthMessage {
+        let mut message = general_message(CLIENT_KEY_HEX, CLIENT_KEY_HEX, nonce);
+        message.payload = Some(bsv_middleware_core::brc104::build_request_payload(
+            request_id,
+            "POST",
+            "/protected",
+            "",
+            &[(
+                "content-type".to_string(),
+                "multipart/form-data".to_string(),
+            )],
+            body,
+        ));
+        let signer_view = StoredSession {
+            session_nonce: CLIENT_HANDSHAKE_NONCE.to_string(),
+            peer_identity_key: test_key(SERVER_KEY_HEX).to_hex(),
+            peer_nonce: Some(SERVER_SESSION_NONCE.to_string()),
+            ..session_for(CLIENT_KEY_HEX, true)
+        };
+        sign_message(&test_wallet(CLIENT_KEY_HEX), &mut message, &signer_view).unwrap();
+        message.payload = None;
+        message
+    }
+
+    /// Under a signature over the media type alone the signed body must open
+    /// with the boundary the request's content type names: a request whose
+    /// header names a boundary its body does not open with is refused as a
+    /// signature that does not verify (401 `ERR_INVALID_AUTH`, unsigned),
+    /// by the auth layer itself, whether or not the host reads the parts.
+    #[tokio::test]
+    async fn a_multipart_request_signed_by_its_media_type_alone_is_refused_when_the_body_does_not_open_with_its_boundary(
+    ) {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n";
+        let request_id = [9u8; 32];
+        for changed in [
+            "multipart/form-data; boundary=c",
+            "multipart/form-data; boundary=\"\"",
+            "multipart/form-data; charset=utf-8",
+            "multipart/form-data; Boundary=c; boundary=b",
+            "multipart/form-data; boundary=b; boundary=b",
+            "multipart/form-data; boundary=\"b;c\"",
+        ] {
+            let message = signed_by_media_type_alone(&request_id, "changed-boundary-nonce", body);
+            let judged = judged_at_the_door(
+                &message,
+                &request_id,
+                session_for(CLIENT_KEY_HEX, true),
+                changed,
+                body,
+            )
+            .await;
+            match judged {
+                GeneralJudgement::Refused(refusal) => {
+                    assert_eq!(
+                        refusal,
+                        AuthRefusal::InvalidSignature("Invalid message signature".into()),
+                        "{changed}"
+                    );
+                    assert_eq!(refusal.code(), "ERR_INVALID_AUTH");
+                }
+                other => panic!("{changed}: refused unsigned: {other:?}"),
+            }
+        }
+    }
+
+    /// Under a signature over the media type alone, a body that opens with
+    /// the content type's boundary (a form with parts, or with none)
+    /// verifies.
+    #[tokio::test]
+    async fn a_multipart_request_signed_by_its_media_type_alone_verifies_when_the_body_opens_with_its_boundary(
+    ) {
+        let request_id = [9u8; 32];
+        for (content_type, body) in [
+            (
+                "multipart/form-data; boundary=b",
+                &b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+            (
+                "multipart/form-data; boundary=\"b\"",
+                &b"--b\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+            ("multipart/form-data; boundary=b", &b"--b--\r\n"[..]),
+            (
+                "multipart/form-data; Boundary=b",
+                &b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+            (
+                "multipart/form-data; charset=utf-8; boundary=\"b\"; x=y",
+                &b"--b\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+        ] {
+            let message = signed_by_media_type_alone(&request_id, "true-boundary-nonce", body);
+            let judged = judged_at_the_door(
+                &message,
+                &request_id,
+                session_for(CLIENT_KEY_HEX, true),
+                content_type,
+                body,
+            )
+            .await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{content_type}: {judged:?}"
+            );
+        }
+    }
+
+    /// Under a signature over the media type alone, a header boundary that
+    /// is a proper prefix of the body's own, or differs from it by one
+    /// character, opens nothing: refused unsigned. A form with no part opens
+    /// with its boundary only when nothing but one line break follows its
+    /// closing delimiter.
+    #[tokio::test]
+    async fn under_the_media_type_alone_a_header_boundary_must_be_the_bodys_own_exactly() {
+        let request_id = [9u8; 32];
+        let body = b"------Bsv1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n------Bsv1--\r\n";
+        for (content_type, body) in [
+            ("multipart/form-data; boundary=--", &body[..]),
+            ("multipart/form-data; boundary=-", &body[..]),
+            ("multipart/form-data; boundary=\"--\"", &body[..]),
+            ("multipart/form-data; boundary=----", &body[..]),
+            ("multipart/form-data; boundary=----Bsv", &body[..]),
+            ("multipart/form-data; boundary=----Bsv2", &body[..]),
+            ("multipart/form-data; boundary=b", &b"--b--x"[..]),
+            ("multipart/form-data; boundary=b", &b"--b--\r\n\r\n"[..]),
+            (
+                "multipart/form-data; boundary=b",
+                &b"--b--\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n"[..],
+            ),
+        ] {
+            let message = signed_by_media_type_alone(&request_id, "prefix-boundary-nonce", body);
+            let judged = judged_at_the_door(
+                &message,
+                &request_id,
+                session_for(CLIENT_KEY_HEX, true),
+                content_type,
+                body,
+            )
+            .await;
+            match judged {
+                GeneralJudgement::Refused(refusal) => assert_eq!(
+                    refusal,
+                    AuthRefusal::InvalidSignature("Invalid message signature".into()),
+                    "{content_type}: {}",
+                    String::from_utf8_lossy(body)
+                ),
+                other => panic!("{content_type}: refused unsigned: {other:?}"),
+            }
+        }
+        for (content_type, body) in [
+            ("multipart/form-data; boundary=----Bsv1", &body[..]),
+            ("multipart/form-data; boundary=b", &b"--b--"[..]),
+            ("multipart/form-data; boundary=b", &b"--b--\r\n"[..]),
+        ] {
+            let message = signed_by_media_type_alone(&request_id, "true-boundary-nonce", body);
+            let judged = judged_at_the_door(
+                &message,
+                &request_id,
+                session_for(CLIENT_KEY_HEX, true),
+                content_type,
+                body,
+            )
+            .await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{content_type}: {judged:?}"
+            );
+        }
+    }
+
+    /// The door's judgement of `message` against `digests` alone.
+    async fn judged_by(
+        message: &AuthMessage,
+        session: StoredSession,
+        digests: &[[u8; 32]],
+    ) -> GeneralJudgement {
+        let store = store_with(session).await;
+        judge_general_message_digest(
+            &test_wallet(SERVER_KEY_HEX),
+            message,
+            &store,
+            &door(),
+            NOW_MS,
+            digests,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A host that verifies by itself is handed every candidate digest in
+    /// order ([`CloudflareTransport::extract_auth_message_digests`]): the
+    /// content type whole first, then by its media type alone when the body
+    /// opens with its boundary. A multipart request signed whole (as the
+    /// reference's client and bsv-rs's `AuthFetch` sign it) verifies by the
+    /// first; the one digest of
+    /// [`CloudflareTransport::extract_auth_message_digest`] is the last
+    /// candidate, against which it fails.
+    #[tokio::test]
+    async fn a_host_that_verifies_by_itself_is_handed_every_candidate_digest() {
+        let content_type = "multipart/form-data; boundary=XyZb0undary";
+        let body = b"--XyZb0undary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XyZb0undary--\r\n";
+        let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+        let digests = CloudflareTransport::request_digests(
+            &request_id,
+            "POST",
+            "/protected",
+            "",
+            [("Content-Type", content_type)],
+            body,
+        )
+        .unwrap();
+        assert_eq!(digests.len(), 2);
+        let candidates = digests.clone();
+        assert!(matches!(
+            judged_by(&message, session.clone(), &candidates[..1]).await,
+            GeneralJudgement::Accepted(_)
+        ));
+        let one = CloudflareTransport::one_digest(&digests).unwrap();
+        assert_eq!(one, candidates[1]);
+        assert!(matches!(
+            judged_by(&message, session, &[one]).await,
+            GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
+        ));
+
+        // Signed by the media type alone: the second candidate verifies.
+        let message = signed_by_media_type_alone(&request_id, "media-type-candidates", body);
+        assert!(matches!(
+            judged_by(
+                &message,
+                session_for(CLIENT_KEY_HEX, true),
+                &candidates[1..]
+            )
+            .await,
+            GeneralJudgement::Accepted(_)
+        ));
+        assert!(matches!(
+            judged_by(
+                &message,
+                session_for(CLIENT_KEY_HEX, true),
+                &candidates[..1]
+            )
+            .await,
+            GeneralJudgement::Refused(AuthRefusal::InvalidSignature(_))
+        ));
+
+        // A body that does not open with its boundary: the whole form alone.
+        let digests = CloudflareTransport::request_digests(
+            &request_id,
+            "POST",
+            "/protected",
+            "",
+            [("Content-Type", content_type)],
+            b"not a form",
+        )
+        .unwrap();
+        assert_eq!(digests.len(), 1);
+        assert_eq!(CloudflareTransport::one_digest(&digests), Some(digests[0]));
+    }
+
+    /// The content type signed whole binds its boundary: such a request is
+    /// judged by its signature alone, whatever its body opens with.
+    #[tokio::test]
+    async fn a_multipart_request_signed_whole_is_judged_by_its_signature_alone() {
+        let content_type = "multipart/form-data; boundary=XyZb0undary";
+        for body in [
+            &b"not a form"[..],
+            &b"--Other\r\n\r\n1\r\n--Other--\r\n"[..],
+        ] {
+            let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+            let judged =
+                judged_at_the_door(&message, &request_id, session, content_type, body).await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{}: {judged:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    /// A request whose content type is not multipart is signed in one form
+    /// and judged by its signature alone, whatever its body opens with.
+    #[tokio::test]
+    async fn a_request_that_is_not_multipart_is_judged_by_its_signature_alone() {
+        for content_type in ["application/json", "text/plain; boundary=b"] {
+            let body = b"{\"a\":1}";
+            let (message, request_id, session) = signed_by_auth_fetch(content_type, body).await;
+            let judged =
+                judged_at_the_door(&message, &request_id, session, content_type, body).await;
+            assert!(
+                matches!(judged, GeneralJudgement::Accepted(_)),
+                "{content_type}: {judged:?}"
+            );
+        }
     }
 
     // ===========================================
@@ -2758,7 +3729,7 @@ mod tests {
                 &store,
                 &door(),
                 NOW_MS,
-                Some([0u8; 32]),
+                &[[0u8; 32]],
             )
             .await;
             drop(body);

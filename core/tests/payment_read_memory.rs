@@ -102,9 +102,9 @@ fn hash_of(i: u64) -> String {
 /// then `empty_outputs` outputs of value 0 and an empty script.
 fn subject(pay: &[u8], empty_outputs: usize) -> Transaction {
     let mut subject = Transaction::new();
-    let mut outside = TransactionInput::new(hash_of(9), 0);
+    let mut outside = TransactionInput::new(bsv_sdk::Txid::from_hex(&hash_of(9)).unwrap(), 0);
     outside.unlocking_script = Some(UnlockingScript::new());
-    subject.inputs.push(outside);
+    subject.inputs_mut().push(outside);
     subject
         .add_output(TransactionOutput::new(
             1000,
@@ -125,15 +125,14 @@ fn subject(pay: &[u8], empty_outputs: usize) -> Transaction {
 /// outputs in turn, output 0 paying `pay`.
 fn payment(outputs: usize, inputs: usize, bump_leaves: usize, pay: &[u8]) -> (Vec<u8>, String) {
     let mut parent = Transaction::new();
-    let mut outside = TransactionInput::new(hash_of(7), 0);
+    let mut outside = TransactionInput::new(bsv_sdk::Txid::from_hex(&hash_of(7)).unwrap(), 0);
     outside.unlocking_script = Some(UnlockingScript::new());
-    parent.inputs.push(outside);
+    parent.inputs_mut().push(outside);
     for _ in 0..outputs {
         parent
             .add_output(TransactionOutput::new(1, LockingScript::new()))
             .unwrap();
     }
-    let parent_txid = parent.id();
     let mut subject = Transaction::new();
     subject
         .add_output(TransactionOutput::new(
@@ -142,15 +141,18 @@ fn payment(outputs: usize, inputs: usize, bump_leaves: usize, pay: &[u8]) -> (Ve
         ))
         .unwrap();
     for i in 0..inputs {
-        let mut input = TransactionInput::new(parent_txid.clone(), (i % outputs) as u32);
+        let mut input = TransactionInput::new(parent.txid(), (i % outputs) as u32);
         input.unlocking_script = Some(UnlockingScript::new());
-        subject.inputs.push(input);
+        subject.inputs_mut().push(input);
     }
     let mut beef = Beef::new();
     let bump = (bump_leaves > 0).then(|| {
-        let mut level0 = vec![MerklePathLeaf::new_txid(0, parent_txid.clone())];
+        let mut level0 = vec![MerklePathLeaf::new_txid(0, parent.txid())];
         for offset in 1..bump_leaves as u64 {
-            level0.push(MerklePathLeaf::new(offset, hash_of(1000 + offset)));
+            level0.push(MerklePathLeaf::new(
+                offset,
+                bsv_sdk::transaction::MerkleHash::from_hex(&hash_of(1000 + offset)).unwrap(),
+            ));
         }
         let mut path = vec![level0];
         for _ in 1..bump_leaves.trailing_zeros() {
@@ -158,17 +160,17 @@ fn payment(outputs: usize, inputs: usize, bump_leaves: usize, pay: &[u8]) -> (Ve
         }
         beef.merge_bump(MerklePath::new(900_000, path).unwrap())
     });
-    beef.merge_raw_tx(parent.to_binary(), bump);
-    beef.merge_raw_tx(subject.to_binary(), None);
-    (beef.to_binary(), subject.id())
+    beef.merge_raw_tx(parent.to_binary(), bump).unwrap();
+    beef.merge_raw_tx(subject.to_binary(), None).unwrap();
+    (beef.to_binary().unwrap(), subject.id())
 }
 
 /// One subject of `empty_outputs + 1` outputs.
 fn many_outputs(empty_outputs: usize, pay: &[u8]) -> (Vec<u8>, String) {
     let subject = subject(pay, empty_outputs);
     let mut beef = Beef::new();
-    beef.merge_raw_tx(subject.to_binary(), None);
-    (beef.to_binary(), subject.id())
+    beef.merge_raw_tx(subject.to_binary(), None).unwrap();
+    (beef.to_binary().unwrap(), subject.id())
 }
 
 fn write_varint(n: u64, out: &mut Vec<u8>) {
@@ -193,7 +195,7 @@ fn many_tiny(tiny: usize, v1: bool, pay: &[u8]) -> (Vec<u8>, String) {
     let mut entries: Vec<Vec<u8>> = (0..tiny)
         .map(|i| {
             let mut tx = Transaction::new();
-            tx.lock_time = i as u32;
+            tx.set_lock_time(i as u32);
             tx.to_binary()
         })
         .collect();

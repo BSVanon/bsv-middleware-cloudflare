@@ -4,7 +4,9 @@
 //! # The payment's bytes
 //!
 //! Every door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes of a
-//! payment unless the host names another figure
+//! payment, measured on the decoded transaction (the BEEF or transaction
+//! bytes, never an encoding that carried them), unless the host names
+//! another figure
 //! ([`verify_brc29_payment_stream_with_limits`]), and refuses a longer one
 //! before it parses or verifies any of it:
 //! [`SizeNotJudged`](UnverifiableReason::SizeNotJudged), not judged. A
@@ -47,7 +49,10 @@
 //!    [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged) for a script
 //!    the host declined memory for under its memory bound: not judged);
 //! 2. the subject (the Atomic BEEF's named transaction, else the last raw
-//!    transaction) has output `output_index`, else `Unverifiable`
+//!    transaction, which no unproven entry of the BEEF may spend, else
+//!    `Unverifiable` ([`SubjectNotLast`](UnverifiableReason::SubjectNotLast),
+//!    the door's own answer; where the reader cannot tell,
+//!    [`SubjectNotDetermined`](UnverifiableReason::SubjectNotDetermined))) has output `output_index`, else `Unverifiable`
 //!    ([`OutputMissing`](UnverifiableReason::OutputMissing)); the output's
 //!    script equals the expected BRC-29 script, else
 //!    [`WrongScript`](PaymentVerdict::WrongScript); its satoshis are at
@@ -92,7 +97,8 @@ use std::io::Read;
 
 use bsv_sdk::transaction::beef_stream::{display_hex, Hash32, SpendRefusal, Step};
 use bsv_sdk::transaction::{
-    verify_stream_structure, BeefDecoder, Element, Headers, Reason, Refusal, Verdict,
+    BeefDecoder, Element, Headers, LastEntrySpend, Progress, Reason, Refusal, StreamVerifier,
+    Verdict,
 };
 
 use crate::brc29::{derive_expected_script, judge_output};
@@ -239,8 +245,10 @@ pub async fn verify_brc29_payment_verified<H: HeaderService + ?Sized>(
 }
 
 /// The most a door reads of a payment, in bytes, unless the host names
-/// another figure: 614,400 (600 KiB) of the payment itself, the BEEF or
-/// transaction as bytes, whatever encoding carried it.
+/// another figure: 614,400 (600 KiB) of the payment itself, measured on the
+/// decoded transaction: the BEEF or transaction as bytes, never the length of
+/// an encoding (base64, JSON, a header's value or a multipart part) that
+/// carried them.
 ///
 /// A door that takes a payment's bytes from outside reads at most this many
 /// of them, and refuses a longer payment BEFORE it parses or verifies any of
@@ -317,9 +325,9 @@ fn reserve_within(bytes: &mut Vec<u8>, extra: usize, ceiling: usize) {
 /// about 13 times the bytes on its stack. A Worker holds the request and its
 /// own state beside the verifier, so this door names a figure well under that
 /// ceiling. An ordinary payment's scripts hold well under a kilobyte of
-/// stack, so no ordinary payment is near it. bsv-rs's own default,
-/// 32,000,000 bytes, is above what an isolate can afford, so this door never
-/// leaves the budget to it. An input whose script the interpreter declines
+/// stack, so no ordinary payment is near it. bsv-rs's own default sets no
+/// budget, so this door never leaves the budget to it. The budget bounds a
+/// script step's working memory as it bounds an element's storage. An input whose script the interpreter declines
 /// memory for under the budget is not judged:
 /// [`UnverifiableReason::MemoryNotJudged`], naming the unproven transaction
 /// (the payment itself or one of its ancestors), the input and this budget. The bound
@@ -370,7 +378,7 @@ pub async fn verify_brc29_payment_stream<S: AsyncByteSource, H: HeaderService + 
 /// script to `n` bytes per stack (the advisory asks for a figure at or below
 /// a sixteenth of the host's memory ceiling; `n` is passed to bsv-rs as
 /// given); `None` means [`DEFAULT_STACK_MEMORY_LIMIT`], never bsv-rs's
-/// own 32,000,000-byte default. A decline under the budget is
+/// own default (no budget). A decline under the budget is
 /// [`Unverifiable`](PaymentVerdict::Unverifiable) with
 /// [`MemoryNotJudged`](UnverifiableReason::MemoryNotJudged)
 /// ([`PaymentVerdict::is_memory_decline`]): not judged at this host's bound,
@@ -518,11 +526,12 @@ async fn read_and_judge<H: HeaderService + ?Sized>(
         )
         .await
         .map_err(|e| PaymentFault::Source(e.to_string()))?;
+    let last_entry = reader.last_entry_spend();
     let Settled {
         satoshis,
         txid,
         roots,
-    } = match tap.settle(verdict) {
+    } = match tap.settle(verdict, last_entry) {
         Ok(settled) => settled,
         Err(word) => return Ok(Err(word)),
     };
@@ -581,16 +590,26 @@ pub fn verify_brc29_payment_structural_only(
         Err(reason) => return Ok(PaymentVerdict::Unverifiable { reason }),
     };
     let mut tap = Tap::new(&expected, output_index, required_satoshis);
-    let verdict = verify_stream_structure(
+    let mut reader = StreamVerifier::structure_only(
         Tee {
             source: tx_bytes,
             tap: &mut tap,
         },
         RootsAskedAfter,
         None,
-    )
-    .map_err(|e| PaymentFault::Source(e.to_string()))?;
-    Ok(match tap.settle(verdict) {
+    );
+    let verdict = loop {
+        match reader
+            .step()
+            .map_err(|e| PaymentFault::Source(e.to_string()))?
+        {
+            Progress::Verdict(verdict) => break verdict,
+            Progress::Stepped => {}
+        }
+    };
+    let last_entry = reader.last_entry_spend();
+    drop(reader);
+    Ok(match tap.settle(verdict, last_entry) {
         Ok(Settled {
             satoshis, roots, ..
         }) => PaymentVerdict::Unverifiable {
@@ -636,7 +655,10 @@ struct Tap<'p> {
     /// A BUMP claims a height no header service can be asked for.
     beyond_headers: Option<Refusal>,
     needs_context: bool,
-    coinbases: std::collections::HashSet<Hash32>,
+    /// A proven coinbase has been noted, and an unproven transaction: a
+    /// spend of the coinbase may need the tip, whichever is written first.
+    proven_coinbase: bool,
+    unproven: bool,
     /// The per-stack memory budget in force at this door, in bytes: the
     /// figure a memory decline names as its `budget`.
     memory_budget: u64,
@@ -655,7 +677,8 @@ impl<'p> Tap<'p> {
             unanchored: None,
             beyond_headers: None,
             needs_context: false,
-            coinbases: std::collections::HashSet::new(),
+            proven_coinbase: false,
+            unproven: false,
             memory_budget: DEFAULT_STACK_MEMORY_LIMIT as u64,
         }
     }
@@ -681,13 +704,13 @@ impl<'p> Tap<'p> {
         match element {
             Element::Bump(bump) => {
                 if bump.block_height > u64::from(u32::MAX) && self.beyond_headers.is_none() {
-                    self.beyond_headers = Some(Refusal {
-                        offset: bump.offset,
-                        reason: Reason::RootNotCarried {
+                    self.beyond_headers = Some(Refusal::new(
+                        bump.offset,
+                        Reason::RootNotCarried {
                             height: bump.block_height,
                             root: bump.root,
                         },
-                    });
+                    ));
                 }
             }
             Element::Tx {
@@ -701,12 +724,17 @@ impl<'p> Tap<'p> {
                     && body.inputs[0].prev == [0; 32]
                     && body.inputs[0].vout == u32::MAX
                 {
-                    self.coinbases.insert(*txid);
+                    self.proven_coinbase = true;
                 }
-                self.needs_context |= bump_index.is_none()
-                    && ((body.lock_time != 0
-                        && body.inputs.iter().any(|i| i.sequence != u32::MAX))
-                        || body.inputs.iter().any(|i| self.coinbases.contains(&i.prev)));
+                self.unproven |= bump_index.is_none();
+                // The tip is asked once, before the reader takes the chunk
+                // that needs it: for an unproven time lock, and for a proven
+                // coinbase beside an unproven transaction in either order
+                // (a spend of the coinbase is judged for its maturity).
+                self.needs_context |= (bump_index.is_none()
+                    && body.lock_time != 0
+                    && body.inputs.iter().any(|i| i.sequence != u32::MAX))
+                    || (self.proven_coinbase && self.unproven);
                 if bump_index.is_none() && body.inputs.is_empty() && self.unanchored.is_none() {
                     self.unanchored = Some(*txid);
                 }
@@ -733,9 +761,24 @@ impl<'p> Tap<'p> {
         }
     }
 
-    /// Steps 1 to 3 over the reader's verdict: the words that need no
-    /// header, or what to hold to headers.
-    fn settle(self, verdict: Verdict) -> Result<Settled, PaymentVerdict> {
+    /// Steps 1 to 3 over the reader's verdict and its answer on the
+    /// transaction written last (`last_entry`, the reader's
+    /// `last_entry_spend`): the words that need no header, or what to hold
+    /// to headers.
+    fn settle(
+        self,
+        verdict: Verdict,
+        last_entry: LastEntrySpend,
+    ) -> Result<Settled, PaymentVerdict> {
+        let last_spent = match self.decoder.subject() {
+            Some(_) => None,
+            None => last_written_refusal(
+                self.subject
+                    .map(|last| display_hex(&last))
+                    .unwrap_or_default(),
+                last_entry,
+            ),
+        };
         let Tap {
             paid,
             subject,
@@ -754,14 +797,15 @@ impl<'p> Tap<'p> {
                 check,
             } => {
                 let check = match check {
-                    MiningCheck::Finality => "Finality",
-                    MiningCheck::CoinbaseMaturity => "CoinbaseMaturity",
+                    MiningCheck::Finality => "Finality".to_string(),
+                    MiningCheck::CoinbaseMaturity => "CoinbaseMaturity".to_string(),
+                    other => format!("{other:?}"),
                 };
                 return Err(unverifiable(UnverifiableReason::MiningContextUnavailable {
                     offset,
                     txid: display_hex(&txid),
                     input,
-                    check: check.into(),
+                    check,
                 }));
             }
             Verdict::Invalid {
@@ -772,7 +816,7 @@ impl<'p> Tap<'p> {
                 return Err(unverifiable(UnverifiableReason::InvalidBeef {
                     offset,
                     kind: format!("{kind:?}"),
-                    reason: describe_refusal(&Refusal { offset, reason }),
+                    reason: describe_refusal(&Refusal::new(offset, reason)),
                 }))
             }
             Verdict::SpendRefused {
@@ -794,6 +838,21 @@ impl<'p> Tap<'p> {
                     attempted: limit.attempted,
                 }));
             }
+            // An input not judged, carried in a spend refusal: read by its
+            // cause, as `Verdict::NotJudged` below.
+            Verdict::SpendRefused {
+                offset,
+                txid,
+                input,
+                why: SpendRefusal::NotJudged { input: at, cause },
+            } => {
+                return Err(unverifiable(not_judged(
+                    offset,
+                    &txid,
+                    input.unwrap_or(at),
+                    cause,
+                )))
+            }
             Verdict::SpendRefused {
                 offset,
                 txid,
@@ -811,6 +870,7 @@ impl<'p> Tap<'p> {
                                 bsv_sdk::script::ScriptResource::Stack
                                 | bsv_sdk::script::ScriptResource::AltStack
                                 | bsv_sdk::script::ScriptResource::ElementSize => "memory",
+                                _ => "memory",
                             };
                             format!("script declined under a {bound} resource bound: {limit:?}")
                         }
@@ -822,10 +882,31 @@ impl<'p> Tap<'p> {
                         | SpendRefusal::P2shOutput { .. }
                         | SpendRefusal::NonFinal { .. }
                         | SpendRefusal::PrematureCoinbase { .. }) => format!("{why:?}"),
+                        why => format!("{why:?}"),
                     },
                 }))
             }
+            // An input not judged, read by its cause.
+            Verdict::NotJudged {
+                offset,
+                txid,
+                input,
+                cause,
+            } => return Err(unverifiable(not_judged(offset, &txid, input, cause))),
+            // An answer of a later release this version does not read: never
+            // accepted.
+            other => {
+                return Err(unverifiable(UnverifiableReason::MalformedTransaction(
+                    format!("the reader's answer is not one this version reads: {other:?}"),
+                )))
+            }
         };
+        // The BEEF was read whole: with no Atomic prefix, the transaction
+        // written last is the payment only when the reader finds no entry
+        // that spends it.
+        if let Some(reason) = last_spent {
+            return Err(unverifiable(reason));
+        }
         let satoshis = match paid {
             None => return Err(unverifiable(UnverifiableReason::NoTransaction)),
             Some(Err(word)) => return Err(word),
@@ -857,6 +938,91 @@ impl<'p> Tap<'p> {
             txid,
             roots,
         })
+    }
+}
+
+/// An input the reader did not judge, by its cause (bsv-rs's
+/// `NotJudgedCause`, a decline: never an accept), each answered on the side
+/// it belongs to:
+///
+/// | cause | the door's answer |
+/// |---|---|
+/// | `WorkBudgetExceeded`, `TransactionWorkBudgetExceeded` (the host's work bound) | the host's `WorkNotJudged`, `cause` naming it: not judged |
+/// | `PreGenesisCoin`, `SourceHeightOverflow` (the payer's coin: its era, its proven height) | the payer's `SpendRefused`, "not judged at this host: {cause}" |
+/// | `PreGenesisSpend`, `TipHeightOverflow`, `ZeroActivationHeight` (the host's tip and chain figures) | the host's `MiningContextUnavailable`, `check` naming the cause: server-side |
+/// | a cause of a later release | the payer's `SpendRefused`, "not judged at this host: {cause}" |
+///
+/// At this door's settings (a per-input work limit, no chain parameters)
+/// the reader reaches `WorkBudgetExceeded` alone.
+fn not_judged(
+    offset: u64,
+    txid: &Hash32,
+    input: u32,
+    cause: bsv_sdk::script::NotJudgedCause,
+) -> UnverifiableReason {
+    use bsv_sdk::script::NotJudgedCause;
+    let payers = |why: String| UnverifiableReason::SpendRefused {
+        offset,
+        txid: display_hex(txid),
+        input: Some(input),
+        why,
+    };
+    match cause {
+        NotJudgedCause::WorkBudgetExceeded { .. }
+        | NotJudgedCause::TransactionWorkBudgetExceeded { .. } => {
+            UnverifiableReason::WorkNotJudged {
+                offset,
+                txid: display_hex(txid),
+                input: Some(input),
+                cause: format!("{cause:?}"),
+            }
+        }
+        NotJudgedCause::PreGenesisCoin { .. } | NotJudgedCause::SourceHeightOverflow { .. } => {
+            payers(format!("not judged at this host: {cause}"))
+        }
+        NotJudgedCause::PreGenesisSpend { .. }
+        | NotJudgedCause::TipHeightOverflow { .. }
+        | NotJudgedCause::ZeroActivationHeight(_) => UnverifiableReason::MiningContextUnavailable {
+            offset,
+            txid: display_hex(txid),
+            input: Some(input),
+            check: format!("{cause:?}"),
+        },
+        other => payers(format!("not judged at this host: {other}")),
+    }
+}
+
+/// With no Atomic prefix the payment is the transaction written last
+/// (`last`), and the reader's answer on it decides (bsv-rs's
+/// `LastEntrySpend`, read after a `Valid` reading): no unproven entry spends
+/// it, or the BEEF carries no transaction, and the door goes on; an unproven
+/// entry spends it, and the door answers
+/// [`SubjectNotLast`](UnverifiableReason::SubjectNotLast); the reader cannot
+/// tell, or answers in a way this version does not read, and the door
+/// answers [`SubjectNotDetermined`](UnverifiableReason::SubjectNotDetermined).
+/// On the first two the door goes on (a BEEF with no transaction in full is
+/// then refused as paying nothing); on every other answer it refuses. Never
+/// an accept here.
+pub(crate) fn last_written_refusal(
+    last: String,
+    last_entry: LastEntrySpend,
+) -> Option<UnverifiableReason> {
+    match last_entry {
+        LastEntrySpend::NoUnprovenSpender | LastEntrySpend::NoTransaction => None,
+        LastEntrySpend::UnprovenSpender { by } => Some(UnverifiableReason::SubjectNotLast {
+            last,
+            spent_by: by.to_string(),
+        }),
+        LastEntrySpend::NotDetermined { reason } => {
+            Some(UnverifiableReason::SubjectNotDetermined {
+                last,
+                reason: format!("{reason:?}"),
+            })
+        }
+        other => Some(UnverifiableReason::SubjectNotDetermined {
+            last,
+            reason: format!("{other:?}"),
+        }),
     }
 }
 
@@ -954,6 +1120,7 @@ fn describe_refusal(refusal: &Refusal) -> String {
         | Reason::NullOutpoint
         | Reason::DuplicateInput
         | Reason::ValueOutOfRange) => format!("{reason:?}"),
+        reason => format!("{reason:?}"),
     };
     format!("invalid BEEF at byte {}: {data}", refusal.offset)
 }
@@ -1115,7 +1282,7 @@ mod tests {
             "the script's place in the raw bytes"
         );
         let inputs = tx
-            .inputs
+            .inputs()
             .iter()
             .map(|_| InputRef {
                 at: 0,
@@ -1135,7 +1302,7 @@ mod tests {
                 inputs,
                 outputs: vec![OutputRef {
                     at: 0,
-                    satoshis: tx.outputs[0].satoshis.unwrap(),
+                    satoshis: tx.outputs()[0].satoshis.unwrap(),
                     script: located,
                 }],
                 lock_time: 0,
@@ -1152,21 +1319,22 @@ mod tests {
             ScriptResource::AltStack,
             ScriptResource::ElementSize,
         ] {
-            let limit = ScriptResourceLimit {
-                resource,
-                limit: 10,
-                attempted: 11,
-                work_spent: (resource == ScriptResource::Work).then_some(10),
-            };
+            let mut limit = ScriptResourceLimit::new(resource, 10, 11);
+            if resource == ScriptResource::Work {
+                limit = limit.with_work_spent(10);
+            }
             let mut tap = Tap::new("", 0, 0);
             tap.memory_budget = 10;
             let verdict = tap
-                .settle(Verdict::SpendRefused {
-                    offset: 42,
-                    txid: [7; 32],
-                    input: Some(3),
-                    why: SpendRefusal::Resource(limit),
-                })
+                .settle(
+                    Verdict::SpendRefused {
+                        offset: 42,
+                        txid: [7; 32],
+                        input: Some(3),
+                        why: SpendRefusal::Resource(limit),
+                    },
+                    LastEntrySpend::NoUnprovenSpender,
+                )
                 .err()
                 .unwrap();
             let reason = reason_of(&verdict);
@@ -1213,6 +1381,158 @@ mod tests {
         }
     }
 
+    /// Each of bsv-rs's seven causes of an input not judged, read by type:
+    /// a work bound is the host's `WorkNotJudged`; a coin of the payer's (its
+    /// era, its height) is the payer's 400 naming the cause; a tip or chain
+    /// figure of the host's is the host's mining context, server-side. The same whether the reader
+    /// answers `Verdict::NotJudged` or a `SpendRefusal::NotJudged`.
+    #[test]
+    fn every_cause_of_an_input_not_judged_names_itself_and_its_side() {
+        use bsv_sdk::block::ActivationHeightsError;
+        use bsv_sdk::script::NotJudgedCause;
+        let txid = "07".repeat(32);
+        let payers = |why: &str| UnverifiableReason::SpendRefused {
+            offset: 42,
+            txid: txid.clone(),
+            input: Some(3),
+            why: why.to_string(),
+        };
+        let hosts = |cause: &NotJudgedCause| UnverifiableReason::MiningContextUnavailable {
+            offset: 42,
+            txid: txid.clone(),
+            input: Some(3),
+            check: format!("{cause:?}"),
+        };
+        let work = |cause: &NotJudgedCause| UnverifiableReason::WorkNotJudged {
+            offset: 42,
+            txid: txid.clone(),
+            input: Some(3),
+            cause: format!("{cause:?}"),
+        };
+        let coin = |cause: &NotJudgedCause| payers(&format!("not judged at this host: {cause}"));
+        type Expected<'a> = &'a dyn Fn(&NotJudgedCause) -> UnverifiableReason;
+        let cases: [(NotJudgedCause, Expected); 7] = [
+            (
+                NotJudgedCause::WorkBudgetExceeded {
+                    input: 3,
+                    budget: 10,
+                    work_done: 4,
+                },
+                &work,
+            ),
+            (
+                NotJudgedCause::TransactionWorkBudgetExceeded {
+                    input: 3,
+                    limit: 10,
+                    total: 11,
+                },
+                &work,
+            ),
+            (
+                NotJudgedCause::PreGenesisCoin {
+                    height: 600_000,
+                    genesis_height: 620_538,
+                },
+                &coin,
+            ),
+            (
+                NotJudgedCause::SourceHeightOverflow {
+                    height: u64::from(u32::MAX) + 1,
+                },
+                &coin,
+            ),
+            (
+                NotJudgedCause::PreGenesisSpend {
+                    height: 600_001,
+                    genesis_height: 620_538,
+                },
+                &hosts,
+            ),
+            (NotJudgedCause::TipHeightOverflow { tip: u32::MAX }, &hosts),
+            (
+                NotJudgedCause::ZeroActivationHeight(ActivationHeightsError::ZeroGenesis),
+                &hosts,
+            ),
+        ];
+        for (cause, expected) in cases {
+            for verdict in [
+                Verdict::NotJudged {
+                    offset: 42,
+                    txid: [7; 32],
+                    input: 3,
+                    cause,
+                },
+                Verdict::SpendRefused {
+                    offset: 42,
+                    txid: [7; 32],
+                    input: Some(3),
+                    why: SpendRefusal::NotJudged { input: 3, cause },
+                },
+            ] {
+                let word = Tap::new("", 0, 0)
+                    .settle(verdict, LastEntrySpend::NoUnprovenSpender)
+                    .err()
+                    .unwrap();
+                let reason = reason_of(&word);
+                assert_eq!(reason, &expected(&cause), "{cause:?}");
+                let hosts_side = matches!(
+                    cause,
+                    NotJudgedCause::PreGenesisSpend { .. }
+                        | NotJudgedCause::TipHeightOverflow { .. }
+                        | NotJudgedCause::ZeroActivationHeight(_)
+                );
+                assert_eq!(reason.is_server_side(), hosts_side, "{cause:?}");
+                assert!(!reason.is_memory_decline());
+            }
+        }
+    }
+
+    #[test]
+    fn a_work_decline_is_the_hosts_not_judged_never_the_payers_refusal() {
+        use bsv_sdk::script::NotJudgedCause;
+        for cause in [
+            NotJudgedCause::WorkBudgetExceeded {
+                input: 3,
+                budget: 10,
+                work_done: 4,
+            },
+            NotJudgedCause::TransactionWorkBudgetExceeded {
+                input: 3,
+                limit: 10,
+                total: 11,
+            },
+        ] {
+            let verdict = Tap::new("", 0, 0)
+                .settle(
+                    Verdict::NotJudged {
+                        offset: 42,
+                        txid: [7; 32],
+                        input: 3,
+                        cause,
+                    },
+                    LastEntrySpend::NoUnprovenSpender,
+                )
+                .err()
+                .unwrap();
+            let reason = reason_of(&verdict);
+            assert_eq!(
+                reason,
+                &UnverifiableReason::WorkNotJudged {
+                    offset: 42,
+                    txid: "07".repeat(32),
+                    input: Some(3),
+                    cause: format!("{cause:?}"),
+                }
+            );
+            assert!(reason.is_work_decline() && !reason.is_server_side());
+            assert!(!reason.is_memory_decline() && !reason.is_size_decline());
+            let text = reason.to_string();
+            assert!(text.starts_with("Not judged: "), "{text}");
+            assert!(text.contains("work resource bound"), "{text}");
+            assert!(!text.to_lowercase().contains("invalid"), "{text}");
+        }
+    }
+
     #[test]
     fn a_memory_decline_names_the_budget_in_force_whatever_the_limit_reports() {
         use bsv_sdk::script::{ScriptResource, ScriptResourceLimit};
@@ -1227,17 +1547,19 @@ mod tests {
                     let mut tap = Tap::new("", 0, 0);
                     tap.memory_budget = budget;
                     let verdict = tap
-                        .settle(Verdict::SpendRefused {
-                            offset: 42,
-                            txid: [7; 32],
-                            input: Some(1),
-                            why: SpendRefusal::Resource(ScriptResourceLimit {
-                                resource,
-                                limit: reported,
-                                attempted: reported + 1,
-                                work_spent: None,
-                            }),
-                        })
+                        .settle(
+                            Verdict::SpendRefused {
+                                offset: 42,
+                                txid: [7; 32],
+                                input: Some(1),
+                                why: SpendRefusal::Resource(ScriptResourceLimit::new(
+                                    resource,
+                                    reported,
+                                    reported + 1,
+                                )),
+                            },
+                            LastEntrySpend::NoUnprovenSpender,
+                        )
                         .err()
                         .unwrap();
                     let reason = reason_of(&verdict);
@@ -1272,14 +1594,17 @@ mod tests {
         let mut beef = Beef::from_binary(&bytes).unwrap();
         let path = MerklePath {
             block_height: PROOF_HEIGHT,
-            path: vec![vec![MerklePathLeaf::new_txid(1, root.clone())]],
+            path: vec![vec![MerklePathLeaf::new_txid(
+                1,
+                bsv_sdk::Txid::from_hex(&root).unwrap(),
+            )]],
         };
         let sdk_reason = path.compute_root(None).unwrap_err().to_string();
         assert!(sdk_reason.contains("0"), "{sdk_reason}");
-        assert!(MerklePath::from_binary(&path.to_binary()).is_err());
-        beef.bumps[0] = path;
+        assert!(MerklePath::from_binary(&path.to_binary().unwrap()).is_err());
+        beef.edit_bump(0, |bump| *bump = path).unwrap();
         let headers = Stub::root(&root);
-        let verdict = full(&beef.to_binary(), &headers).await;
+        let verdict = full(&beef.to_binary().unwrap(), &headers).await;
         let reason = reason_of(&verdict);
         assert!(!reason.is_server_side());
         assert!(matches!(reason, UnverifiableReason::InvalidBeef { .. }));
@@ -1569,7 +1894,7 @@ mod tests {
         tap.note(&element_of(&parent, OP_TRUE, 7));
         tap.note(&element_of(&subject, &our_script_bytes(), 40));
         assert_eq!(
-            refused(tap.settle(valid_no_root())),
+            refused(tap.settle(valid_no_root(), LastEntrySpend::NoUnprovenSpender)),
             PaymentVerdict::Unverifiable {
                 reason: UnverifiableReason::NoProof { txid: parent.id() }
             }
@@ -1587,7 +1912,7 @@ mod tests {
         };
         std::io::copy(&mut tee, &mut std::io::sink()).unwrap();
         assert_eq!(
-            refused(tap.settle(valid_no_root())),
+            refused(tap.settle(valid_no_root(), LastEntrySpend::NoUnprovenSpender)),
             PaymentVerdict::Unverifiable {
                 reason: UnverifiableReason::NoProof { txid: subject.id() }
             }
@@ -1816,7 +2141,7 @@ mod tests {
     #[tokio::test]
     async fn no_transaction_and_no_output_are_the_payers_side() {
         let headers = Stub::root("00".repeat(32).as_str());
-        let empty = Beef::new().to_binary();
+        let empty = Beef::new().to_binary().unwrap();
         assert_eq!(
             *reason_of(&full(&empty, &headers).await),
             UnverifiableReason::NoTransaction
@@ -1913,6 +2238,523 @@ mod tests {
         assert!(headers.asked().is_empty());
     }
 
+    // ---- with no Atomic prefix: the payment is the transaction written last ----
+
+    /// A transaction spending `parent:vout` with an empty unlock.
+    fn spending_output(parent: &Transaction, vout: u32, outputs: &[(u64, Vec<u8>)]) -> Transaction {
+        let mut tx = rootless(outputs);
+        let mut input = bsv_sdk::transaction::TransactionInput::new(parent.txid(), vout);
+        input.unlocking_script = Some(bsv_sdk::script::UnlockingScript::new());
+        tx.inputs_mut().push(input);
+        tx
+    }
+
+    /// A V2 BEEF of `txs` in the order given (written by hand: the writer
+    /// sorts), `txs[proven]` proven by a one-leaf BUMP at `PROOF_HEIGHT`.
+    /// Returns the BEEF and the root (the proven txid).
+    fn beef_written(txs: &[&Transaction], proven: usize) -> (Vec<u8>, String) {
+        use bsv_sdk::primitives::{sha256d, to_var_int};
+        let mut v = bsv_sdk::transaction::BEEF_V2.to_le_bytes().to_vec();
+        v.push(1);
+        v.extend(to_var_int(u64::from(PROOF_HEIGHT)));
+        v.extend_from_slice(&[1, 1, 0, 2]);
+        v.extend_from_slice(&sha256d(&txs[proven].to_binary()));
+        v.extend(to_var_int(txs.len() as u64));
+        for (i, tx) in txs.iter().enumerate() {
+            v.extend_from_slice(if i == proven { &[1, 0][..] } else { &[0][..] });
+            v.extend_from_slice(&tx.to_binary());
+        }
+        (v, txs[proven].id())
+    }
+
+    /// `beef` under an Atomic prefix naming `subject`.
+    fn atomic(subject: &Transaction, beef: &[u8]) -> Vec<u8> {
+        let mut v = bsv_sdk::transaction::ATOMIC_BEEF.to_le_bytes().to_vec();
+        v.extend_from_slice(&bsv_sdk::primitives::sha256d(&subject.to_binary()));
+        v.extend_from_slice(beef);
+        v
+    }
+
+    /// `bytes`, `chunk` bytes at a time.
+    struct Chunked<'a> {
+        bytes: &'a [u8],
+        chunk: usize,
+    }
+    impl AsyncByteSource for Chunked<'_> {
+        async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            if self.bytes.is_empty() {
+                return Ok(None);
+            }
+            let (head, rest) = self.bytes.split_at(self.chunk.min(self.bytes.len()));
+            self.bytes = rest;
+            Ok(Some(head.to_vec()))
+        }
+    }
+
+    /// Every door that takes a subject from a BEEF: the full check (slice
+    /// and stream, in chunks), the structural-only check and the output-only
+    /// check, in that order.
+    async fn every_door(beef: &[u8], service: &Stub) -> Vec<PaymentVerdict> {
+        let mut verdicts = vec![full(beef, service).await];
+        for chunk in [1, 7, 4096] {
+            let streamed = verify_brc29_payment_stream(
+                SERVER_KEY,
+                &sender_identity(),
+                "prefix",
+                "suffix",
+                &mut Chunked { bytes: beef, chunk },
+                0,
+                1000,
+                Some(service),
+                None,
+            )
+            .await
+            .unwrap();
+            verdicts.push(match streamed {
+                Ok(paid) => PaymentVerdict::Verified {
+                    satoshis: paid.satoshis,
+                },
+                Err(word) => word,
+            });
+        }
+        verdicts.push(structural(beef));
+        verdicts.push(
+            crate::verify_payment_output(
+                SERVER_KEY,
+                &sender_identity(),
+                "prefix",
+                "suffix",
+                beef,
+                0,
+                1000,
+            )
+            .unwrap(),
+        );
+        verdicts
+    }
+
+    #[tokio::test]
+    async fn with_no_prefix_a_last_transaction_another_entry_spends_is_the_doors_own_refusal() {
+        // The proven parent pays the price to the server's key at 0 and
+        // OP_TRUE at 1; the child, written first, spends output 1. Every door
+        // that takes a subject from the BEEF answers its own word, asks no
+        // header and reads no output verdict.
+        let parent = spending(
+            &rootless(&[(1, vec![0x52])]),
+            &[(1000, our_script_bytes()), (1000, OP_TRUE.to_vec())],
+        );
+        let child = spending_output(&parent, 1, &[(1000, vec![0x52])]);
+        let (beef, root) = beef_written(&[&child, &parent], 1);
+        let service = Stub::root(&root);
+        let refusal = UnverifiableReason::SubjectNotLast {
+            last: parent.id(),
+            spent_by: child.id(),
+        };
+        for verdict in every_door(&beef, &service).await {
+            assert_eq!(
+                verdict,
+                PaymentVerdict::Unverifiable {
+                    reason: refusal.clone()
+                }
+            );
+        }
+        assert_eq!(crate::payment_subject_txid(&beef), Err(refusal.clone()));
+        assert!(service.asked().is_empty());
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "This door judges the transaction written last: write the payment last. The transaction written last is {}; {}, written before it, spends it.",
+                parent.id(),
+                child.id()
+            )
+        );
+        // The child spends the server's output itself (no signature): the
+        // full check's reader refuses the spend as it reads; every door that
+        // reads no script answers the door's own word.
+        let child = spending_output(&parent, 0, &[(1000, vec![0x52])]);
+        let (beef, _) = beef_written(&[&child, &parent], 1);
+        assert!(matches!(
+            reason_of(&full(&beef, &service).await),
+            UnverifiableReason::SpendRefused { .. }
+        ));
+        let refusal = UnverifiableReason::SubjectNotLast {
+            last: parent.id(),
+            spent_by: child.id(),
+        };
+        assert_eq!(reason_of(&structural(&beef)), &refusal);
+        assert_eq!(
+            crate::verify_payment_output(
+                SERVER_KEY,
+                &sender_identity(),
+                "prefix",
+                "suffix",
+                &beef,
+                0,
+                1000
+            )
+            .unwrap(),
+            PaymentVerdict::Unverifiable {
+                reason: refusal.clone()
+            }
+        );
+        assert_eq!(crate::payment_subject_txid(&beef), Err(refusal));
+    }
+
+    #[tokio::test]
+    async fn the_same_transactions_written_in_order_or_named_by_a_prefix_are_judged_by_their_output(
+    ) {
+        let parent = spending(
+            &rootless(&[(1, vec![0x52])]),
+            &[(1000, vec![0x52]), (1000, OP_TRUE.to_vec())],
+        );
+        let child = spending_output(&parent, 1, &[(1000, our_script_bytes())]);
+        let (plain, root) = beef_written(&[&parent, &child], 0);
+        let atomic = atomic(&child, &plain);
+        let service = Stub::root(&root);
+        for beef in [&plain, &atomic] {
+            let mut doors = every_door(beef, &service).await;
+            let structural_only = doors.remove(doors.len() - 2);
+            for verdict in doors {
+                assert_eq!(verdict, PaymentVerdict::Verified { satoshis: 1000 });
+            }
+            assert_eq!(
+                *reason_of(&structural_only),
+                UnverifiableReason::RootsUnchecked {
+                    satoshis: 1000,
+                    roots: 1
+                }
+            );
+            assert_eq!(crate::payment_subject_txid(beef), Ok(child.id()));
+        }
+    }
+
+    /// A V2 BEEF of `entries` in the order given (written by hand: the
+    /// writer sorts), each a raw transaction or, for `(tx, false)`, its txid
+    /// alone; the transactions at `proven` are the leaves, in that order, of
+    /// one BUMP of one level at `PROOF_HEIGHT`. Returns the BEEF and the
+    /// root (display hex).
+    fn beef_entries(
+        entries: &[(&Transaction, bool)],
+        proven: &[&Transaction],
+    ) -> (Vec<u8>, String) {
+        use bsv_sdk::primitives::{sha256d, to_var_int};
+        let leaf = |tx: &Transaction| sha256d(&tx.to_binary());
+        let mut v = bsv_sdk::transaction::BEEF_V2.to_le_bytes().to_vec();
+        v.push(1);
+        v.extend(to_var_int(u64::from(PROOF_HEIGHT)));
+        v.push(1);
+        v.extend(to_var_int(proven.len() as u64));
+        for (offset, tx) in proven.iter().enumerate() {
+            v.extend(to_var_int(offset as u64));
+            v.push(2);
+            v.extend_from_slice(&leaf(tx));
+        }
+        let mut root = match proven {
+            [one] => leaf(one).to_vec(),
+            [left, right] => sha256d(&[leaf(left), leaf(right)].concat()).to_vec(),
+            _ => unreachable!("one or two leaves"),
+        };
+        root.reverse();
+        v.extend(to_var_int(entries.len() as u64));
+        for (tx, raw) in entries {
+            if !raw {
+                v.push(2);
+                v.extend_from_slice(&leaf(tx));
+            } else if proven.iter().any(|p| p.id() == tx.id()) {
+                v.extend_from_slice(&[1, 0]);
+                v.extend_from_slice(&tx.to_binary());
+            } else {
+                v.push(0);
+                v.extend_from_slice(&tx.to_binary());
+            }
+        }
+        (v, hex::encode(root))
+    }
+
+    #[tokio::test]
+    async fn with_no_prefix_a_last_transaction_also_written_before_it_is_not_determined() {
+        // P proven pays OP_TRUE; T spends P:0 and pays the price to the
+        // server's key at 0 and OP_TRUE at 1; E spends T:1. T is written
+        // last and also written before E: the reader cannot tell whether an
+        // entry spends the transaction written last, and every door refuses
+        // with its own word, asks no header and judges no output.
+        let p = spending(&rootless(&[(1, vec![0x52])]), &[(5000, OP_TRUE.to_vec())]);
+        let t = spending(&p, &[(1000, our_script_bytes()), (1000, OP_TRUE.to_vec())]);
+        let e = spending_output(&t, 1, &[(1000, vec![0x52])]);
+        let (beef, root) = beef_written(&[&p, &t, &e, &t], 0);
+        let service = Stub::root(&root);
+        let refusal = UnverifiableReason::SubjectNotDetermined {
+            last: t.id(),
+            reason: "RepeatedLastEntry".into(),
+        };
+        for verdict in every_door(&beef, &service).await {
+            assert_eq!(
+                verdict,
+                PaymentVerdict::Unverifiable {
+                    reason: refusal.clone()
+                }
+            );
+        }
+        assert_eq!(crate::payment_subject_txid(&beef), Err(refusal.clone()));
+        assert!(service.asked().is_empty());
+        assert!(!refusal.is_server_side());
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "This door judges the transaction written last and cannot tell whether another entry of this BEEF spends it: {}, written last, is also written before it. Write each transaction once with the payment last, or name the payment with an Atomic prefix.",
+                t.id()
+            )
+        );
+        // The payment's txid alone written first, a child spending it, then
+        // the payment in full: the full check's reader refuses the child's
+        // spend of a txid-only parent as it reads; every door that reads no
+        // script answers the door's own word.
+        let paying = spending(
+            &rootless(&[(1, vec![0x52])]),
+            &[(1000, our_script_bytes()), (1000, OP_TRUE.to_vec())],
+        );
+        let child = spending_output(&paying, 1, &[(1000, vec![0x52])]);
+        let (beef, root) = beef_entries(
+            &[(&paying, false), (&child, true), (&paying, true)],
+            &[&paying],
+        );
+        let service = Stub::root(&root);
+        assert!(matches!(
+            reason_of(&full(&beef, &service).await),
+            UnverifiableReason::SpendRefused { .. }
+        ));
+        let refusal = UnverifiableReason::SubjectNotDetermined {
+            last: paying.id(),
+            reason: "RepeatedLastEntry".into(),
+        };
+        assert_eq!(reason_of(&structural(&beef)), &refusal);
+        assert_eq!(
+            crate::verify_payment_output(
+                SERVER_KEY,
+                &sender_identity(),
+                "prefix",
+                "suffix",
+                &beef,
+                0,
+                1000
+            )
+            .unwrap(),
+            PaymentVerdict::Unverifiable {
+                reason: refusal.clone()
+            }
+        );
+        assert_eq!(crate::payment_subject_txid(&beef), Err(refusal));
+    }
+
+    #[tokio::test]
+    async fn with_no_prefix_a_proven_entry_that_spends_the_last_transaction_leaves_it_the_payment()
+    {
+        // G proven pays OP_TRUE; L spends G:0 and pays the price to the
+        // server's key at 0 and OP_TRUE at 1; Q, proven by the same BUMP,
+        // spends L:1 and is written before it. The door counts the spenders
+        // the reader judges, the unproven ones: a proven entry is a mined
+        // transaction whose root the door holds to a header, so L, written
+        // last, is the payment and is judged by its output.
+        let g = spending(&rootless(&[(1, vec![0x52])]), &[(5000, OP_TRUE.to_vec())]);
+        let l = spending(&g, &[(1000, our_script_bytes()), (1000, OP_TRUE.to_vec())]);
+        let q = spending_output(&l, 1, &[(1000, vec![0x52])]);
+        let (beef, root) = beef_entries(&[(&g, true), (&q, true), (&l, true)], &[&g, &q]);
+        let service = Stub::root(&root);
+        let mut doors = every_door(&beef, &service).await;
+        let structural_only = doors.remove(doors.len() - 2);
+        for verdict in doors {
+            assert_eq!(verdict, PaymentVerdict::Verified { satoshis: 1000 });
+        }
+        assert_eq!(
+            *reason_of(&structural_only),
+            UnverifiableReason::RootsUnchecked {
+                satoshis: 1000,
+                roots: 1
+            }
+        );
+        assert_eq!(crate::payment_subject_txid(&beef), Ok(l.id()));
+    }
+
+    #[tokio::test]
+    async fn a_beef_with_no_transaction_in_full_pays_nothing_at_every_door() {
+        // No entry at all, and a payment's txid alone: no transaction is
+        // written in full, so nothing pays. The full and structural checks
+        // answer `NoTransaction`; the output check and the subject's txid
+        // answer that the BEEF carries no subject to read.
+        let paying = spending(&rootless(&[(1, vec![0x52])]), &[(1000, our_script_bytes())]);
+        let (stub, root) = beef_entries(&[(&paying, false)], &[&paying]);
+        let empty = Beef::new().to_binary().unwrap();
+        for (beef, unreadable) in [
+            (&empty, "No transactions in BEEF".to_string()),
+            (
+                &stub,
+                format!("Transaction {} not found in BEEF", paying.id()),
+            ),
+        ] {
+            let service = Stub::root(&root);
+            let mut doors = every_door(beef, &service).await;
+            let output_only = doors.pop().unwrap();
+            for verdict in doors {
+                assert_eq!(*reason_of(&verdict), UnverifiableReason::NoTransaction);
+            }
+            assert!(
+                matches!(reason_of(&output_only), UnverifiableReason::MalformedTransaction(text) if text.contains(&unreadable)),
+                "{output_only:?}"
+            );
+            assert!(matches!(
+                crate::payment_subject_txid(beef),
+                Err(UnverifiableReason::MalformedTransaction(text)) if text.contains(&unreadable)
+            ));
+        }
+    }
+
+    /// The door's rule for a BEEF with no Atomic prefix is the reader's own
+    /// answer (`last_entry_spend`): the tap keeps no state that grows with
+    /// the bundle, and the subject reader parses a payment once.
+    #[test]
+    fn the_rule_for_a_beef_with_no_prefix_is_the_readers_answer() {
+        let doors = include_str!("payment_verify.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert_eq!(
+            doors.matches(".last_entry_spend()").count(),
+            2,
+            "both readers ask"
+        );
+        assert!(!doors.contains("HashMap") && !doors.contains("HashSet"));
+        let subject = include_str!("brc29.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(subject.contains(".last_entry_spend()"));
+        assert_eq!(
+            subject.matches("from_beef").count() + subject.matches("from_binary").count(),
+            1,
+            "one parse"
+        );
+    }
+
+    /// A header service answering `root` at every height and a tip at
+    /// `tip_height`, counting the tips asked.
+    struct TipStub {
+        root: String,
+        tip_height: u32,
+        tips_asked: std::cell::Cell<u32>,
+    }
+    impl HeaderService for TipStub {
+        async fn mining_tip(&self) -> Result<Option<ChainTip>, ServiceError> {
+            self.tips_asked.set(self.tips_asked.get() + 1);
+            Ok(Some(
+                ChainTip::new(self.tip_height, 1_700_000_000)
+                    .with_genesis_height(620_538)
+                    .with_csv_height(419_328),
+            ))
+        }
+        async fn merkle_root(&self, _height: u32) -> Result<Option<MerkleRoot>, ServiceError> {
+            Ok(Some(MerkleRoot::new(&self.root)))
+        }
+    }
+
+    /// The full check over `beef`, whole and in chunks of 1 and 7 bytes,
+    /// each with a header service of its own: each door's verdict and the
+    /// tips it asked.
+    async fn full_doors_with_tip(beef: &[u8], root: &str) -> Vec<(PaymentVerdict, u32)> {
+        let service = || TipStub {
+            root: root.to_string(),
+            tip_height: 900_000,
+            tips_asked: std::cell::Cell::new(0),
+        };
+        let whole = service();
+        let verdict = verify_brc29_payment(
+            SERVER_KEY,
+            &sender_identity(),
+            "prefix",
+            "suffix",
+            beef,
+            0,
+            1000,
+            Some(&whole),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut doors = vec![(verdict, whole.tips_asked.get())];
+        for chunk in [1, 7] {
+            let streamed = service();
+            let verdict = match verify_brc29_payment_stream(
+                SERVER_KEY,
+                &sender_identity(),
+                "prefix",
+                "suffix",
+                &mut Chunked { bytes: beef, chunk },
+                0,
+                1000,
+                Some(&streamed),
+                None,
+            )
+            .await
+            .unwrap()
+            {
+                Ok(paid) => PaymentVerdict::Verified {
+                    satoshis: paid.satoshis,
+                },
+                Err(word) => word,
+            };
+            doors.push((verdict, streamed.tips_asked.get()));
+        }
+        doors
+    }
+
+    #[tokio::test]
+    async fn a_spend_of_a_coinbase_asks_the_tip_whichever_is_written_first() {
+        // A coinbase proven at PROOF_HEIGHT pays OP_TRUE; the child spends it
+        // and pays the price to the server's key. The host's tip is at
+        // 900,000, so the coinbase is mature: the door asks the tip once,
+        // whether the coinbase is written before its spender or after it.
+        let mut coinbase = Transaction::new();
+        let mut input = bsv_sdk::transaction::TransactionInput::new(
+            bsv_sdk::Txid::from_display_bytes([0; 32]),
+            u32::MAX,
+        );
+        input.unlocking_script =
+            Some(bsv_sdk::script::UnlockingScript::from_binary(&[3, 0x50, 0xf8, 0x0c]).unwrap());
+        coinbase.inputs_mut().push(input);
+        coinbase
+            .add_output(bsv_sdk::transaction::TransactionOutput::new(
+                5000,
+                bsv_sdk::script::LockingScript::from_binary(OP_TRUE).unwrap(),
+            ))
+            .unwrap();
+        let child = spending(&coinbase, &[(1000, our_script_bytes())]);
+        let (in_order, root) = beef_written(&[&coinbase, &child], 0);
+        let (child_first, _) = beef_written(&[&child, &coinbase], 1);
+        let named = atomic(&child, &child_first);
+        for (verdict, asked) in full_doors_with_tip(&in_order, &root).await {
+            assert_eq!(verdict, PaymentVerdict::Verified { satoshis: 1000 });
+            assert_eq!(asked, 1);
+        }
+        // Written after its spender with no prefix, the coinbase is the
+        // transaction written last, which the child spends: the door's own
+        // answer, once the reader has judged the spend with the tip.
+        for (verdict, asked) in full_doors_with_tip(&child_first, &root).await {
+            assert_eq!(
+                verdict,
+                PaymentVerdict::Unverifiable {
+                    reason: UnverifiableReason::SubjectNotLast {
+                        last: coinbase.id(),
+                        spent_by: child.id(),
+                    }
+                }
+            );
+            assert_eq!(asked, 1);
+        }
+        for (verdict, asked) in full_doors_with_tip(&named, &root).await {
+            assert_eq!(verdict, PaymentVerdict::Verified { satoshis: 1000 });
+            assert_eq!(asked, 1);
+        }
+    }
+
     /// The named opt-out keeps every offline check (the structure, the
     /// output, the proof's presence) and answers a proof with roots
     /// `RootsUnchecked`, by name, carrying the amount.
@@ -2003,7 +2845,7 @@ mod tests {
                 PROOF_HEIGHT,
                 vec![vec![bsv_sdk::transaction::MerklePathLeaf::new_txid(
                     0,
-                    forged.id(),
+                    forged.txid(),
                 )]],
             )
             .unwrap(),
@@ -2012,12 +2854,12 @@ mod tests {
         // last so it stays the subject.
         let subject = Transaction::from_beef(&honest, None).unwrap();
         let mut rebuilt = Beef::new();
-        for bump in beef.bumps.clone() {
+        for bump in beef.bumps().to_vec() {
             rebuilt.merge_bump(bump);
         }
-        rebuilt.merge_raw_tx(forged.to_binary(), Some(1));
-        rebuilt.merge_raw_tx(subject.to_binary(), Some(0));
-        let bytes = rebuilt.to_binary();
+        rebuilt.merge_raw_tx(forged.to_binary(), Some(1)).unwrap();
+        rebuilt.merge_raw_tx(subject.to_binary(), Some(0)).unwrap();
+        let bytes = rebuilt.to_binary().unwrap();
         let headers = Stub::root(&honest_root);
         let verdict = full(&bytes, &headers).await;
         assert_eq!(

@@ -20,7 +20,8 @@ use worker::{Headers, Request};
 
 pub use bsv_middleware_core::brc104::{auth_headers, HttpRequestData, HttpResponseData};
 use bsv_middleware_core::brc104::{
-    build_request_payload, message_to_headers, request_payload_digest, signable_request_headers,
+    build_request_payload, message_to_headers, request_payload_digest,
+    signable_request_header_forms, signable_request_headers,
 };
 
 /// The isolate's count of the request-body bytes the auth layer holds at
@@ -213,17 +214,59 @@ impl CloudflareTransport {
     /// Extract a message and one owned body, hashing its signed frame incrementally.
     /// General messages have no payload copy; verify the returned digest.
     ///
+    /// The one digest is the LAST candidate of
+    /// [`Self::extract_auth_message_digests`]: for a `multipart/form-data`
+    /// content type with parameters whose body opens with the boundary it
+    /// names, the content type by its media type alone; otherwise the content
+    /// type whole. A multipart request whose client signed the content type
+    /// whole (as the reference's client and bsv-rs's `AuthFetch` sign it)
+    /// does not verify against it when its body opens with its boundary. A
+    /// host that verifies by itself calls
+    /// [`Self::extract_auth_message_digests`] and tries every candidate;
+    /// [`process_auth`](crate::process_auth) and its twins remain the
+    /// documented way and try them all.
+    ///
     /// The body is read as [`Self::extract_auth_message`] reads it.
     pub async fn extract_auth_message_digest(
         req: &mut Request,
     ) -> Result<(AuthMessage, Vec<u8>, Option<[u8; 32]>)> {
         let body = Self::read_body_at_defaults(req).await?;
-        let (message, body, digest) = Self::message_from_body(req, true, body)?;
+        let (message, body, digests) = Self::message_from_body(req, true, body)?;
         Ok((
             message,
             body.map(BoundedBody::into_vec).unwrap_or_default(),
-            digest,
+            Self::one_digest(&digests),
         ))
+    }
+
+    /// Extract a message and one owned body, with EVERY candidate digest of
+    /// its signed frame, in order: the content type whole first
+    /// ([`signable_request_header_forms`]); then, for a `multipart/form-data`
+    /// content type with parameters and only where the body opens with the
+    /// boundary it names, the content type by its media type alone
+    /// ([`signable_request_headers`]). A request whose content type is not
+    /// multipart has one candidate. A host that verifies by itself accepts
+    /// the message when its signature verifies against any candidate, as
+    /// [`process_auth`](crate::process_auth) does. A handshake message has
+    /// none.
+    ///
+    /// The body is read as [`Self::extract_auth_message`] reads it.
+    pub async fn extract_auth_message_digests(
+        req: &mut Request,
+    ) -> Result<(AuthMessage, Vec<u8>, Vec<[u8; 32]>)> {
+        let body = Self::read_body_at_defaults(req).await?;
+        let (message, body, digests) = Self::message_from_body(req, true, body)?;
+        Ok((
+            message,
+            body.map(BoundedBody::into_vec).unwrap_or_default(),
+            digests,
+        ))
+    }
+
+    /// The one digest [`Self::extract_auth_message_digest`] answers: the
+    /// last candidate.
+    pub(crate) fn one_digest(digests: &[[u8; 32]]) -> Option<[u8; 32]> {
+        digests.last().copied()
     }
 
     /// Read the request's body with [`read_bounded`], the ONE bounded
@@ -264,8 +307,8 @@ impl CloudflareTransport {
         req: &Request,
         digest_only: bool,
         body: BoundedBody<'static>,
-    ) -> Result<(AuthMessage, Option<BoundedBody<'static>>, Option<[u8; 32]>)> {
-        let mut digest = None;
+    ) -> Result<(AuthMessage, Option<BoundedBody<'static>>, Vec<[u8; 32]>)> {
+        let mut digests = Vec::new();
         // Extract header values first before consuming the body
         let version = req
             .headers()
@@ -312,9 +355,7 @@ impl CloudflareTransport {
         let request_id = Self::get_request_id(req).unwrap_or([0u8; 32]);
 
         // Parse identity key
-        let identity_key = PublicKey::from_hex(&identity_key_hex).map_err(|e| {
-            AuthCloudflareError::InvalidAuthentication(format!("Invalid identity key: {}", e))
-        })?;
+        let identity_key = read_identity_key(&identity_key_hex)?;
 
         // Parse message type
         let message_type = MessageType::from_str(&message_type_str).ok_or_else(|| {
@@ -352,22 +393,22 @@ impl CloudflareTransport {
                 .map(|q| format!("?{}", q))
                 .unwrap_or_default();
 
-            // Extract signable headers from the request.
-            // Must match SimplifiedFetchTransport rules: include x-bsv-* (excluding
-            // x-bsv-auth-*) and authorization, sorted alphabetically by key.
-            let signable_headers = signable_request_headers(req.headers());
-
             // Build payload with HTTP metadata
             if digest_only {
-                digest = Some(request_payload_digest(
+                digests = Self::request_digests(
                     &request_id,
                     &method,
                     full_url.path(),
                     &search,
-                    &signable_headers,
+                    req.headers(),
                     body.bytes(),
-                ));
+                )?;
             } else {
+                // The headers the request signs: bsv-rs's list
+                // (`signable_request_headers`), a signed name given twice
+                // refused as the request reader refuses it.
+                let signable_headers = signable_request_headers(req.headers())
+                    .map_err(|e| AuthCloudflareError::InvalidAuthentication(e.to_string()))?;
                 let payload = build_request_payload(
                     &request_id,
                     &method,
@@ -411,7 +452,50 @@ impl CloudflareTransport {
             }
         }
 
-        Ok((msg, raw_body_bytes, digest))
+        Ok((msg, raw_body_bytes, digests))
+    }
+
+    /// The digests of the signed frame a general request may carry, from
+    /// the request's own method, path, query, headers and body: each a form
+    /// the door verifies the message's signature against, in order. A
+    /// signed header name given twice is `InvalidAuthentication`, in the
+    /// words of bsv-rs's request reader.
+    pub(crate) fn request_digests<I, K, V>(
+        request_id: &[u8; 32],
+        method: &str,
+        path: &str,
+        search: &str,
+        headers: I,
+        body: &[u8],
+    ) -> Result<Vec<[u8; 32]>>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let headers: Vec<(String, String)> = headers
+            .into_iter()
+            .map(|(key, value)| (key.as_ref().to_string(), value.as_ref().to_string()))
+            .collect();
+        let mut forms =
+            signable_request_header_forms(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .map_err(|e| AuthCloudflareError::InvalidAuthentication(e.to_string()))?;
+        // The second form (a multipart content type by its media type alone)
+        // is read only for a body that opens with the boundary the content
+        // type names; otherwise the request is judged by the first alone.
+        let opens_with_boundary = headers.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("content-type")
+                && crate::middleware::multipart::opens_with_boundary(value, body)
+        });
+        if !opens_with_boundary {
+            forms.truncate(1);
+        }
+        Ok(forms
+            .iter()
+            .map(|signable| {
+                request_payload_digest(request_id, method, path, search, signable, body)
+            })
+            .collect())
     }
 
     /// Builds response headers from an AuthMessage
@@ -430,10 +514,93 @@ impl CloudflareTransport {
     }
 }
 
+/// Reads the `x-bsv-auth-identity-key` header in the reference's one form
+/// (bsv-blockchain/ts-stack `57c5f130`,
+/// `packages/middleware/auth-express-middleware/src/index.ts`,
+/// `isCompressedPublicKey`): `02` or `03` and the x coordinate as 64 hex
+/// digits, either case, of a point on the curve written as the key writes
+/// itself. Every other text is refused as the door's malformed message.
+pub(crate) fn read_identity_key(value: &str) -> Result<PublicKey> {
+    let invalid = || {
+        AuthCloudflareError::InvalidAuthentication(
+            "Invalid identity key: a compressed public key (02 or 03 and 64 hex digits) is required"
+                .into(),
+        )
+    };
+    let bytes = value.as_bytes();
+    if bytes.len() != 66
+        || !(value.starts_with("02") || value.starts_with("03"))
+        || !bytes.iter().all(u8::is_ascii_hexdigit)
+    {
+        return Err(invalid());
+    }
+    let key = PublicKey::from_hex(value).map_err(|_| invalid())?;
+    if key.to_hex() != value.to_ascii_lowercase() {
+        return Err(invalid());
+    }
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bsv_middleware_core::brc104::{build_request_payload, write_varint};
+
+    /// The identity-key header is read in the reference's one form: `02` or
+    /// `03` and the x coordinate as 64 hex digits, a point on the curve
+    /// written as the key writes itself (either case). A hybrid (`06`,
+    /// `07`), an uncompressed (`04`), an odd-length or an x at or past the
+    /// field prime is refused before any session is asked, though the
+    /// library's lenient reader takes each of them.
+    #[test]
+    fn the_identity_key_header_is_read_in_the_compressed_form_alone() {
+        let key = PublicKey::from_private_key(
+            &bsv_sdk::primitives::PrivateKey::from_hex(&format!("{:064x}", 7)).unwrap(),
+        );
+        let compressed = key.to_hex();
+        assert_eq!(read_identity_key(&compressed).unwrap().to_hex(), compressed);
+        assert_eq!(
+            read_identity_key(&compressed.to_uppercase())
+                .unwrap()
+                .to_hex(),
+            compressed
+        );
+        let uncompressed = key.to_hex_uncompressed();
+        let hybrid = format!(
+            "{}{}",
+            if key.y_is_even() { "06" } else { "07" },
+            &uncompressed[2..]
+        );
+        // An x past the prime: a small x on the curve, written plus p.
+        let small = (1u32..=0x3d0)
+            .find(|x| PublicKey::from_hex(&format!("02{x:064x}")).is_ok())
+            .expect("a small x on the curve");
+        let past_p = format!(
+            "02fffffffffffffffffffffffffffffffffffffffffffffffffffffffe{:08x}",
+            0xffff_fc2f_u32 + small
+        );
+        for lenient in [&uncompressed, &hybrid, &past_p] {
+            assert!(PublicKey::from_hex(lenient).is_ok(), "{lenient}");
+        }
+        let odd = compressed[1..].to_string();
+        for refused in [
+            uncompressed.as_str(),
+            hybrid.as_str(),
+            past_p.as_str(),
+            &compressed[..65],
+            odd.as_str(),
+            "",
+            "02aa",
+        ] {
+            assert!(
+                matches!(
+                    read_identity_key(refused),
+                    Err(AuthCloudflareError::InvalidAuthentication(_))
+                ),
+                "{refused}"
+            );
+        }
+    }
 
     // ===========================================
     // Varint encoding tests
@@ -1216,6 +1383,7 @@ mod body_bound_tests {
         for name in [
             "pub async fn extract_auth_message(",
             "pub async fn extract_auth_message_digest(",
+            "pub async fn extract_auth_message_digests(",
         ] {
             let from = &src[src.find(name).unwrap()..];
             let body = &from[..from.find("\n    }\n").unwrap()];

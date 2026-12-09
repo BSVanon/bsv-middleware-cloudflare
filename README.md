@@ -7,7 +7,7 @@ Port of [`auth-express-middleware`](https://github.com/bitcoin-sv/auth-express-m
 ## What it provides
 
 - **`process_auth`** / **`process_auth_with_storage`** - BRC-103/104 mutual identity handshake, session verification, certificate exchange, and per-request replay protection (each `x-bsv-auth-nonce` is single-use per session). Returns the authenticated identity key, a reusable session handle, and the raw request body. Every authentication refusal is a 401 response from the middleware itself (0.4.1), with CORS, unsigned; an `Err` is a fault (storage, the server's key, the transport).
-- **`process_payment_with_storage`** - BRC-29 payment verification. Emits `402 Payment Required` with derivation prefix, accepts `x-bsv-payment` header, reads output 0 of the payment and refuses it (`400 ERR_INVALID_PAYMENT`, the quote kept) unless it pays this server's BRC-29 derived key at least the price (0.3.8; 400 since 0.4.0), internalizes via a remote wallet storage endpoint, gates on the wallet's `accepted` flag, and enforces single-use derivation prefixes. `satoshis_paid` is the amount read from the output. The prefix binds its first txid permanently (M14).
+- **`process_payment_with_storage`** - BRC-29 payment verification. Emits `402 Payment Required` with derivation prefix, accepts `x-bsv-payment` header, reads output 0 of the payment and refuses it (`400 ERR_INVALID_PAYMENT`, the quote kept) unless it pays this server's BRC-29 derived key at least the price (0.3.8; 400 since 0.4.0), internalizes via a remote wallet storage endpoint, gates on the wallet's `accepted` flag, and enforces single-use derivation prefixes. `satoshis_paid` is the amount read from the output. The prefix binds its first txid permanently (M14). A host that keeps the header-only entry point (`process_payment_with_storage` or `process_payment_with_storage_signed`) on this release advertises the header alone on its 402 (that entry point reads no body): to keep offering multipart, call the `_and_body` entry point (`process_payment_with_storage_and_body` or `process_payment_with_storage_signed_and_body`).
 - **`sign_json_response`** - signs outbound JSON responses so BRC-103/104 clients (e.g. `AuthFetch`) can verify server identity and message integrity. Equivalent to Express's `res.json` hijacking, but explicit.
 - **`WorkerStorageClient`** - WASM-compatible RPC client for a wallet storage server (e.g. `storage.babbage.systems`), used by the payment middleware and optional refund flows.
 - **Optional `refund` feature** - BRC-41 refund transaction builder for partial-refund scenarios (e.g. AI agents that pre-charge and refund on failure). Not present in the Express reference.
@@ -43,15 +43,18 @@ Workers are request-scoped and have no in-process memory, so a direct port of th
 
 Error codes, HTTP statuses, and all `x-bsv-auth-*` / `x-bsv-payment-*` header names are identical to the Express versions. Clients that talk to Express middleware will talk to this middleware unchanged.
 
+Where the payment door answers a situation otherwise than the reference's payment middleware, each place is a row of
+[`docs/REFERENCE-DIFFERENCES.md`](docs/REFERENCE-DIFFERENCES.md).
+
 ## Install
 
 ```toml
-bsv-middleware-cloudflare = "0.7.10"
+bsv-middleware-cloudflare = "0.8.0"
 # Runtime-free hosts:
-bsv-middleware-core = "0.4.8"
+bsv-middleware-core = "0.5.0"
 ```
 
-Both crates require bsv-rs 0.8.15 or later in 0.8.x (caret). Work limits are optional, default `None`. Every script a
+Both crates require bsv-rs 0.9.5 or a later 0.9 patch (caret). Work limits are optional, default `None`. Every script a
 payment runs is held to a per-stack memory budget of `DEFAULT_STACK_MEMORY_LIMIT` (1,000,000 bytes; bsv-rs advisory
 GHSA-7vx5-cf5p-5c48's ceiling for a 128 MB isolate is 8,000,000, a sixteenth of its memory, and a Worker holds the request
 and its own state beside the verifier; an ordinary payment's scripts hold well under a kilobyte of stack); a host that
@@ -94,19 +97,51 @@ SDK's `MerklePath`, with a payer-side refusal naming the offset. See [the migrat
 
 ### A payment longer than this host reads: 413, not judged
 
-Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment (614,400, 600 KiB: the BEEF or
-transaction as bytes, whatever encoding carried it) and refuses a longer one **before** it parses or verifies any of
+Every verifying door reads at most `DEFAULT_PAYMENT_BYTES_LIMIT` bytes of a payment (614,400, 600 KiB) and refuses a longer one **before** it parses or verifies any of
 it, before anything is claimed or handed to a wallet. A Worker's isolate is memory-limited, and a door bounds what it
-reads. A door that takes a slice compares the slice's length before any reader
+reads. The figure is measured on the decoded transaction: the bytes of the BEEF or transaction that the payment's
+`transaction` member decodes to, never the length of the `x-bsv-payment` header's value or of the multipart part as
+presented (its base64 and the JSON around it). A door that takes a slice compares the slice's length before any reader
 is built. A door that takes a source counts the bytes as it pulls them and pulls no further once it holds one byte
 past the figure; no reader sees a byte past it. The multipart transport's source (`PaymentPart::transaction()`) is the
 payment part alone: it is counted, and the request's other parts keep whatever the host allows. `split_multipart_payment`
 checks the base64 of the whole payment part, so a malformed encoding is the payer's 400 `ERR_MALFORMED_PAYMENT` at any
 figure a host names. The header door
-(`process_payment_with_storage`) counts the payment from its base64's length before decoding it. The cap is on the
-payment's part only.
+(`process_payment_with_storage`) computes the decoded transaction's length from its base64's length, before decoding it.
+The figure bounds the payment alone: the request's other parts keep whatever the host allows.
 
 The reference's payment middleware (bsv-blockchain/ts-stack 57c5f13, `packages/middleware/payment-express-middleware`) names a figure for a payment carried in the body, 4 MiB of payment JSON by default (`src/index.ts:368`), refuses a larger part with 413 and the code `ERR_MALFORMED_PAYMENT`, and leaves a header-carried payment's size to the HTTP server. The status here matches the reference's (413). The code differs on purpose: `ERR_PAYMENT_SIZE`, because the payment is not judged, so it is not malformed. The default here is lower than the reference's. An ordinary payment is about a kilobyte (in 727 real payments the median was 1.2 KB and the largest 434 KB), and a host that must read a larger payment names its figure. The figure is provisional: it is read again at each bsv-rs pin of this crate and raised to the door's natural figure when a pin allows it.
+
+The stock payment door (`process_payment_with_storage` and its twins) takes a payment only as Atomic BEEF (BRC-95), as
+the reference's door does (`parseAtomicPayment`, bsv-blockchain/ts-stack 57c5f13,
+`packages/middleware/payment-express-middleware/src/index.ts:105-126`): a payment with no Atomic prefix is 400
+`ERR_INVALID_PAYMENT` ("The payment transaction is not an Atomic BEEF: send the payment as Atomic BEEF (BRC-95), the
+form a BRC-100 wallet's createAction returns."), before the prefix is claimed or the wallet called. The door hands the
+wallet the transaction the prefix names and its own dependency closure alone, as bsv-rs's `Beef::to_binary_atomic`
+writes it, not what else the bundle carried.
+
+The verifier a host calls itself (`verify_brc29_payment` and its stream and source forms, `verify_brc29_payment_output`,
+the core's `verify_payment_output` and `payment_subject_txid`) also reads a BEEF with no Atomic prefix. There a payment
+BEEF with no Atomic prefix is judged by the transaction written last, which no unproven entry of the BEEF
+may spend (no input of such an entry names it). The door reads bsv-rs's own answer on it (`last_entry_spend`, one
+answer at the end of the stream with no state that grows with the BEEF, and the same question of the one parse at the
+output check); an entry proven by a BUMP is a mined transaction whose root the door holds to a header and is not
+counted. When an unproven entry spends it, the door's own answer is the core's
+`UnverifiableReason::SubjectNotLast { last, spent_by }`: `response_class()` answers it
+(400, `ERR_SUBJECT_NOT_LAST`) with the body of `PaymentVerifyError::subject_not_last_body()`:
+
+```json
+{"status":"error","code":"ERR_SUBJECT_NOT_LAST","description":"This door judges the transaction written last: write the payment last. The transaction written last is {last}; {spentBy}, written before it, spends it.","last":"{last}","spentBy":"{spentBy}"}
+```
+
+Where the reader cannot tell whether an entry spends the transaction written last (at these doors, a transaction
+written last whose txid is also written earlier in the BEEF), the door never accepts: its answer is the core's
+`UnverifiableReason::SubjectNotDetermined { last, reason }`, 400 `ERR_SUBJECT_NOT_DETERMINED` in
+`response_class()`, the quote kept; its description is the reason's text: "This door judges the transaction written last
+and cannot tell whether another entry of this BEEF spends it: {last}, written last, is also written before it. Write
+each transaction once with the payment last, or name the payment with an Atomic prefix."
+
+A BEEF with an Atomic prefix is judged by the transaction the prefix names.
 
 The core's reason is `UnverifiableReason::SizeNotJudged { size, budget }` (`size` where the door knows it: a slice's
 length; absent at a source door). `response_class()` answers it 413 `ERR_PAYMENT_SIZE`
@@ -249,10 +284,41 @@ The adapter keeps its existing verify signatures with no budget. Read
 or `verify_brc29_payment_source`. `PAYMENT_WORK_LIMIT` is optional: absent or
 blank means no bound, a positive decimal u64 bounds each unproven input,
 and `0` or a non-number is `BadWorkLimit`, 500 `ERR_SERVER_MISCONFIGURED`.
-The fleet uses `1000000` units per input; a one-input P2PKH witness needs 490.
-A resource decline is payer-side, 400 `ERR_PAYMENT_INVALID`, with the quote kept.
+A bound of `1000000` units per input is a working figure; a one-input P2PKH witness needs 490.
+A work decline is this host's, not the payer's: not judged, 422 `ERR_PAYMENT_WORK`
+(`WorkNotJudged`), with the quote kept.
 The bound is per input, not per request. The Worker's configured CPU cap bounds
 total request work (Paid defaults to 30 seconds); this release adds no request clock.
+
+The stock door reads a multipart payment through `process_payment_with_storage_and_body`
+(or `process_payment_with_storage_signed_and_body`): pass the body the auth entry point
+returned, and hand the handler the returned `PaymentRequestBody` (the part `body` and its
+content type for a payment sent in a multipart body, the request's body as it came
+otherwise). Its 402 names `header,multipart`. The entry points given the request alone
+read the `x-bsv-payment` header and name `header`: each 402 names only the transports its
+door reads. A host that keeps the header-only entry point (`process_payment_with_storage` or `process_payment_with_storage_signed`) on this release advertises the header alone on its 402 (that entry point reads no body): to keep offering multipart, call the `_and_body` entry point (`process_payment_with_storage_and_body` or `process_payment_with_storage_signed_and_body`). The payment part is the one named `x-bsv-payment` (the reference's
+`multipartPayment.ts`), read under the door's figure; the part `body` is handed on intact;
+the whole content type as the reference's client signs it and the media type alone are both
+verified. Under the media type alone the signed body must open with the boundary the content type
+names: a request whose body does not is refused as a signature that does not verify (401
+`ERR_INVALID_AUTH`). A content type that gives the boundary parameter twice, in any letter case,
+names no boundary and is refused so. A multipart request with no part named `x-bsv-payment` (a form with no part at all
+included) is no payment, as the reference's door reads it: the 402 challenge.
+
+The largest payment a payer can make through this door, by transport:
+- In a multipart body: `DEFAULT_PAYMENT_BYTES_LIMIT`, 614,400 bytes of decoded transaction: the door's figure,
+  measured on the bytes the part's `transaction` member decodes to. The part as presented is read up to the base64 of
+  that figure and 4,096 bytes for the JSON's other members; a longer part is 413 `ERR_PAYMENT_SIZE`, not judged, with no
+  size named. The
+  request's body as a whole is bound by the auth layer (`BodyBounds`, 8 MiB by default) and by
+  the zone's Cloudflare plan (100 MB on Free and Pro).
+- In the `x-bsv-payment` header: under 96,000 bytes of decoded transaction. Cloudflare takes at most
+  128 KB of request headers in total ("Request header size | 128 KB (total)",
+  https://developers.cloudflare.com/workers/platform/limits/), the payment travels as base64
+  (4 characters for 3 bytes: 128,000 × 3 / 4 = 96,000) inside JSON, and the request's other
+  headers (the BRC-104 auth headers among them) share the same 128 KB.
+
+So a payment larger than about 90 KB goes by multipart, which is why the door reads it.
 
 After authentication, use `split_multipart_payment(&req, body)` and feed
 `payment.transaction()` to the source verifier with `payment.prefix()` and
@@ -261,7 +327,7 @@ only the handler payload is copied out, and base64 decodes in 3 KB chunks.
 The x402 helper switches above **8,192 bytes of payment JSON**, when multipart
 is advertised. It sends an `x-bsv-payment` JSON part and an optional binary
 `body` part. This is the helper's threshold, replacing the design's approximate
-16 KB. The old `prepare_multipart_payment` remains available, deprecated.
+16 KB. `prepare_multipart_payment` is removed in adapter 0.8.0: call `split_multipart_payment`.
 BRC-104 authenticates the entire body before payment verification; its digest
 path holds one body copy. Signed refusal payloads keep their existing shape.
 
@@ -334,7 +400,7 @@ Secret: `wrangler secret put SERVER_PRIVATE_KEY` (64-char hex secp256k1 private 
 
 | Feature | Default | Pulls in |
 |---|---|---|
-| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.7.10) |
+| `refund` | off | `bsv-middleware-core/refund` (`ripemd`) - enables `refund::issue_refund` for BRC-41 partial refunds, and `refund::issue_refund_from_payment` (a refund whose one input is the payment's output, at most `refund::largest_full_refund` of it; it needs a storage server that lets an output received as a wallet payment be named as an input, as the `bsv-wallet-infra-cloudflare` server does, and the default server is not established to) with `refund::refund_status` (0.8.0) |
 | `d1-claims` | off | `worker/d1` - enables exact payment-prefix bindings and idempotency claims on D1 |
 
 ## Parity with Express middleware
@@ -346,7 +412,7 @@ All error codes, HTTP statuses, and header names match the Express versions:
 | Auth error codes | `UNAUTHORIZED`, `ERR_INVALID_AUTH`, `ERR_SESSION_NOT_FOUND` | identical |
 | Payment error codes | `ERR_PAYMENT_REQUIRED`, `ERR_MALFORMED_PAYMENT`, `ERR_INVALID_DERIVATION_PREFIX`, `ERR_PAYMENT_FAILED` | identical |
 | Headers | `x-bsv-auth-*`, `x-bsv-payment-*` | identical |
-| HTTP statuses | 400 / 401 / 402 / 500 | claim-store faults: 503 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, `Retry-After: 5`, quote and prefix kept; plus 503 `ERR_HEADER_SERVICE_UNAVAILABLE` when the header service cannot answer (the quote kept); a payment that cannot be verified for the payer's reason (invalid BEEF, a refused spend, no proof) is 400 `ERR_INVALID_PAYMENT` with the quote kept (0.5.0); every authentication refusal is a 401 `AuthResult::Response` (0.4.1), never an `Err` |
+| HTTP statuses | 400 / 401 / 402 / 500 | claim-store faults: 503 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, `Retry-After: 5`, quote and prefix kept; plus, at the verifying doors (`verify_brc29_payment*`; never at the stock door, whose output check asks no header service), 503 `ERR_HEADER_SERVICE_UNAVAILABLE` when the header service cannot answer (the quote kept); a payment that cannot be verified for the payer's reason (invalid BEEF, a refused spend, no proof) is 400 `ERR_INVALID_PAYMENT` with the quote kept (0.5.0); every authentication refusal is a 401 `AuthResult::Response` (0.4.1), never an `Err` |
 
 Known divergences (architectural, not bugs):
 - **Response signing is explicit.** Callers invoke `sign_json_response` rather than relying on `res.json` interception.
@@ -355,12 +421,12 @@ Known divergences (architectural, not bugs):
 - **Payment internalizes via HTTP to a wallet storage server**, not a local `WalletInterface`. Required for Workers (no local wallet possible).
 - **No SPV on the middleware's own path.** `process_payment_with_storage` checks output 0's script and amount and nothing else about the transaction: no merkle proof is checked against a block header there. Whether the payment is real and confirmable is left to the wallet storage server's `internalizeAction`, which this crate does not verify. Run `verify_brc29_payment` (through a header service) before it when a proof must be checked.
 
-Deliberate hardening divergences (the reference is weaker here; security audit findings #30/#44):
+Where this crate answers more strictly than the reference:
 - **Auth replay protection.** The TS stack (`@bsv/sdk` `Peer.processGeneralMessage`) never records consumed per-request nonces, so a byte-identical signed request replays successfully there for the whole session TTL. This crate consumes each `(session nonce, x-bsv-auth-nonce)` pair and rejects duplicates with `401 ERR_REPLAYED_REQUEST`. See `middleware::auth` docs for the exact residual window under eventually-consistent KV.
 - **Every authentication refusal is a 401 answer (0.4.1).** The reference answers `401 UNAUTHORIZED` only when no auth headers are present; a general message its SDK refuses (another identity's key over the session, a bad signature, a session that never completed its handshake) is swallowed by the `Peer` and never answered. Here each of those is `401 ERR_INVALID_AUTH` (`ERR_SESSION_NOT_FOUND` for an unknown session), from `process_auth*` as an `AuthResult::Response` with CORS, so `AuthFetch`-class clients re-handshake; an `Err` from `process_auth*` is a fault (storage, the server's key, the transport), the host's 500.
-- **`accepted` gate.** `payment-express-middleware` calls `next()` even when `wallet.internalizeAction` returns `accepted: false`. Here a rejected payment returns `402` with a fresh challenge and never reaches the handler.
+- **`accepted` gate.** As the reference's door (`payment-express-middleware/src/index.ts:166-175`, `:306-308`): a wallet result that is not newly accepted (`accepted` not `true`, or `isMerge` present and not `false`) is 409 `ERR_PAYMENT_REPLAYED`, never a new challenge, and never reaches the handler; its body also names the payment's `txid`, `derivationPrefix`, `derivationSuffix` and the payer's `senderIdentityKey`, and the door logs one line with the same four, for a payer or a host to settle it by hand. One answer is served instead: `accepted: true, isMerge: true` on a payment presented again after an attempt with it ended in a wallet error at a door of the same claim store (whichever door of that store released it: the claim does not read the door), where the claim store answers `PrefixClaim::Retaken` (`D1PrefixStore` does, `KvPrefixStore` does not) and every door that shares the wallet identity uses that store; the payment is then served once across every door of that store (`docs/REFERENCE-DIFFERENCES.md`). A wallet call that ends in an error is 400 `ERR_PAYMENT_FAILED` with the door's own sentence; the wallet's text is logged alone.
 - **The paying output's script.** `payment-express-middleware` 2.1.9 reads output 0's satoshis and refuses below the price with `400 ERR_INVALID_PAYMENT`, and leaves the script to its wallet's signer. Here the storage server is not a signer, so output 0 must also pay this server's BRC-29 derived key; a short or misdirected payment gets the reference's `400 ERR_INVALID_PAYMENT` with the quote kept (no fresh challenge, the prefix not consumed), before the storage is called (0.3.8 answered 402 with a fresh challenge; 400 since 0.4.0).
-- **M14 payment derivation prefixes.** Each prefix binds its first subject txid forever before any wallet call. Another txid is refused with 400 `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund. The same txid is refused while held or served; an internalize error releases only its own attempt for an identical retry. Wallet rejection keeps the binding held. `process_payment` was removed in 0.7.0.
+- **M14 payment derivation prefixes.** Each prefix binds its first subject txid forever before any wallet call. Another txid is refused with 400 `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund. The same txid is refused while held or served, with the reference's 409 `ERR_PAYMENT_REPLAYED` ("This payment was already used."); an internalize error releases only its own attempt for an identical retry. Wallet rejection keeps the binding held. `process_payment` was removed in 0.7.0.
 
 ## Consumers
 
@@ -427,8 +493,7 @@ The check runs, in order:
    the service cannot answer for (outage, timeout, HTTP error, height not yet indexed) is `Unverifiable` with
    `HeaderLookupFailed { height, .. }` (the server's own condition: 503-class, the quote kept, the client retries the
    same payment), and a root that differs from the header is `RootMismatch` (a fraud signal). 0.3.x accepted the first
-   case with a logged warning; 0.4.0 fails closed, by the project's ruling of 2026-10-08: an unchecked root is not
-   evidence.
+   case with a logged warning; 0.4.0 fails closed: an unchecked root is not evidence.
 
 > **Warning: a header service URL is required.** The crate ships no header service and never skips SPV silently.
 > Pass the base URL of your own ChainTracks-compatible service as `header_url` (for example a ChainTracks deployment
@@ -486,13 +551,13 @@ verification and before the wallet, then sign any `PrefixGate::Refuse` body.
 `ERR_PAYMENT_UNAVAILABLE`, `retryable: true`, with the quote and prefix kept,
 no fresh challenge, and `Retry-After: 5`. Pass `FaultPosture::Closed` at every
 host and pass `Refuse { status, body, headers }` through `sign_json_response`.
-`FaultPosture::Open` is deprecated by the owner's ruling of 2026-10-19;
+`FaultPosture::Open` is deprecated;
 it returns `Fault` for one compatibility release only. The stock payment path
 returns the same 503 on a `PaymentPrefixStore` fault.
 
 | Claim-store failure | Status | Code | Retry |
 |---|---|---|---|
-| Store fault, missing `CLAIMS`, or invalid txid shape (fleet `Closed`); stock store fault | 503 | `ERR_PAYMENT_UNAVAILABLE` | `retryable: true`, `Retry-After: 5`; same payment, quote and prefix kept |
+| Store fault, missing `CLAIMS`, or invalid txid shape (`payment_prefix_gate`, `Closed`); stock store fault | 503 | `ERR_PAYMENT_UNAVAILABLE` | `retryable: true`, `Retry-After: 5`; same payment, quote and prefix kept |
 
 No refusal body includes either transaction's txid. `release_payment_prefix`
 retains the binding. `claim_payment_nonce` / `release_payment_nonce` and
@@ -516,7 +581,7 @@ and a write at one edge reaches the others after about 60 seconds.
 A DO auth backend does not change the payment backend; select D1 separately.
 
 ```toml
-bsv-middleware-cloudflare = { version = "0.7.10", features = ["d1-claims"] }
+bsv-middleware-cloudflare = { version = "0.8.0", features = ["d1-claims"] }
 ```
 
 ## Session storage backends

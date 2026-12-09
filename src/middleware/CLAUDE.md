@@ -174,7 +174,7 @@ let signed = sign_json_response(&data, 200, &extra_headers, &session)?;
    - Checks output 0 and reads the subject txid, then claims through `PaymentPrefixStore`
    - M14: another txid gets 400 `ERR_INVALID_DERIVATION_PREFIX`, no fresh challenge, no internalize or refund
    - Held/served prefixes refuse their own txid too; release after an internalize error allows only that txid to retry
-   - `accepted: false` keeps the binding held; all bindings persist without expiry
+   - the same txid again: 409 `ERR_PAYMENT_REPLAYED`; a wallet result not newly accepted: 409 `ERR_PAYMENT_REPLAYED` with `txid` and `derivationPrefix`, the binding held; all bindings persist without expiry
    - Creates a `WorkerStorageClient` (BRC-103/104 client to remote storage server)
    - Initializes connection: `make_available()` → `find_or_insert_user()`
    - Calls `internalize_action()` on the storage client to process payment
@@ -367,7 +367,7 @@ All error responses are JSON with this structure:
 | `ERR_REPLAYED_REQUEST` | 401 | auth | The per-request nonce was already used (hardening, not in the reference) |
 | `ERR_SERVER_MISCONFIGURED` | 500 | payment | Payment middleware called without prior auth |
 | `ERR_PAYMENT_REQUIRED` | 402 | payment | Payment needed for this resource |
-| `ERR_MALFORMED_PAYMENT` | 400 | payment | Cannot parse payment JSON |
+| `ERR_MALFORMED_PAYMENT` | 400 | payment | The payment cannot be read, or a multipart body is not the payment form (each multipart fault its own sentence) |
 | `ERR_INVALID_DERIVATION_PREFIX` | 400 | payment | HMAC nonce verification failed |
 | `ERR_PAYMENT_UNAVAILABLE` | 503 | payment | Claim-store fault; retryable, `Retry-After: 5`, quote and prefix kept, no fresh challenge |
 | `ERR_PAYMENT_FAILED` | 400 | payment | Transaction internalization failed |

@@ -195,9 +195,9 @@ async fn run_case(case: &Value) -> (Result<PaymentVerdict, PaymentFault>, Vec<u3
 /// up the linked ancestry.
 fn txids_named(tx: &Transaction, out: &mut Vec<String>) {
     out.push(tx.id());
-    for input in &tx.inputs {
+    for input in tx.inputs() {
         if let Some(source) = &input.source_txid {
-            out.push(source.clone());
+            out.push(source.to_string());
         }
         if let Some(parent) = &input.source_transaction {
             txids_named(parent, out);
@@ -242,8 +242,8 @@ fn check_case_is_self_consistent(case: &Value, name: &str) -> Transaction {
     let tx = Transaction::from_beef(&hex::decode(s(txv, "beef_hex")).unwrap(), None).unwrap();
     assert_eq!(tx.id(), s(txv, "txid"), "{name}: txid");
     let listed = txv["outputs"].as_array().unwrap();
-    assert_eq!(tx.outputs.len(), listed.len(), "{name}: output count");
-    for (out, want) in tx.outputs.iter().zip(listed) {
+    assert_eq!(tx.outputs().len(), listed.len(), "{name}: output count");
+    for (out, want) in tx.outputs().iter().zip(listed) {
         assert_eq!(out.satoshis.unwrap_or(0), u(want, "satoshis"), "{name}");
         assert_eq!(
             out.locking_script.to_hex(),

@@ -7,6 +7,7 @@
     "test": "node run.mjs"
   },
   "devDependencies": {
+    "@bsv/sdk": "4.2.0",
     "miniflare": "4.20260426.0"
   }
 }

@@ -124,7 +124,7 @@ const PRICE: u64 = 1000;
 
 fn issued_prefix() -> String {
     let wallet = ProtoWallet::new(Some(PrivateKey::from_hex(SERVER_KEY).unwrap()));
-    block_on(create_nonce(&wallet, None, ORIGINATOR)).unwrap()
+    block_on(create_nonce(&wallet, None, Some(ORIGINATOR))).unwrap()
 }
 
 /// Bytes with every value from 0 to 255 at a realistic spread.
@@ -287,6 +287,9 @@ fn wallet_step_through_a_value(
             counterparty: Some(Counterparty::Other(
                 PublicKey::from_hex(CLIENT_IDENTITY).unwrap(),
             )),
+            privileged: None,
+            privileged_reason: None,
+            seek_permission: None,
         })
         .unwrap();
     assert!(!signature.signature.is_empty() && !rpc_body_str.is_empty());

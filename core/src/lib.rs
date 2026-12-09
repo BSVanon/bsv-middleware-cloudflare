@@ -53,13 +53,13 @@
 //! [`PaymentVerdict::Verified`] serves, and [`PaymentVerdict::Unverifiable`]
 //! is a refusal (fail closed, 2026-10-08): a server-side reason (a header
 //! the service could not answer for) is a 5xx with the quote kept, a
-//! payer-side reason (invalid bytes, a refused spend, no proof) is a 4xx
-//! (the no-root ruling of 2026-10-09).
+//! payer-side reason (invalid bytes, a refused spend, no proof) is a 4xx.
 //!
 //! ## The payment's bytes
 //!
 //! Every verifying door reads at most [`DEFAULT_PAYMENT_BYTES_LIMIT`] bytes
-//! of a payment unless the host names another figure, and refuses a longer
+//! of a payment, measured on the decoded transaction (the BEEF or
+//! transaction bytes, never an encoding that carried them), unless the host names another figure, and refuses a longer
 //! one before it parses any of it
 //! ([`UnverifiableReason::SizeNotJudged`], not judged: a bound of the host,
 //! not a rule of the chain). No count bound lives here: a payment within
@@ -98,6 +98,7 @@ pub use body_bound::{
 pub use brc104::{auth_headers, HttpRequestData, HttpResponseData};
 pub use brc29::{
     expected_locking_script, payment_subject_txid, verify_payment_output, BRC29_PROTOCOL_ID,
+    PAYMENT_PARSE_OVERHEAD_MULTIPLE,
 };
 pub use header_service::{ChainTip, HeaderService, LookupFn, MerkleRoot, NoService, ServiceError};
 pub use payment_verify::{

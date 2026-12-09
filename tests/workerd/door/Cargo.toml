@@ -1,0 +1,26 @@
+# The door test Worker the reference's own client drives (`../reference-client.mjs`):
+# this crate's auth door and stock payment door, or a stub wallet storage server
+# for the door's `internalizeAction`, by the `ROLE` binding. A package of its own,
+# outside the workspace; never published.
+#   worker-build --release   (worker-build 0.8.4)
+[package]
+name = "door-worker"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+bsv-middleware-cloudflare = { path = "../../..", features = ["d1-claims"] }
+bsv-middleware-core = { path = "../../../core" }
+worker = "0.8"
+serde_json = "1"
+getrandom = { version = "0.2", features = ["js"] }
+
+[profile.release]
+opt-level = "s"
+
+[workspace]

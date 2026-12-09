@@ -177,15 +177,13 @@ pub use middleware::auth::{
     seal_lane_response_text, sign_json_response, sign_response, AuthMiddlewareOptions, AuthResult,
     AuthSession, LaneAuth, LaneAuthResult, SessionLaneOptions,
 };
-#[allow(deprecated)]
-pub use middleware::multipart::{
-    prepare_multipart_payment, split_multipart_payment, MultipartPayment, PaymentPart,
-};
+pub use middleware::multipart::{split_multipart_payment, MultipartPayment, PaymentPart};
 #[allow(deprecated)]
 pub use middleware::payment::{
     add_payment_headers, payment_headers, process_payment_with_storage,
-    process_payment_with_storage_signed, PaymentMiddlewareOptions, PaymentResult,
-    PAYMENT_NONCE_SCOPE,
+    process_payment_with_storage_and_body, process_payment_with_storage_signed,
+    process_payment_with_storage_signed_and_body, PaymentMiddlewareOptions, PaymentRequestBody,
+    PaymentResult, PAYMENT_NONCE_SCOPE,
 };
 pub use middleware::session_lane;
 #[cfg(feature = "d1-claims")]
@@ -203,7 +201,8 @@ pub use payment_verify::{
     verify_brc29_payment_verdict, verify_brc29_payment_verified,
     verify_brc29_payment_with_header_lookup, PaymentVerifyError, UrlHeaderService,
     DEFAULT_CHAINTRACKS_URL, DEFAULT_PAYMENT_BYTES_LIMIT, DEFAULT_STACK_MEMORY_LIMIT,
-    ERR_PAYMENT_MEMORY, ERR_PAYMENT_SIZE,
+    ERR_PAYMENT_MEMORY, ERR_PAYMENT_SIZE, ERR_PAYMENT_WORK, ERR_SUBJECT_NOT_DETERMINED,
+    ERR_SUBJECT_NOT_LAST,
 };
 pub use storage::do_session::{AuthSessionStore, DoSessionStorage};
 pub use storage::{
